@@ -89,7 +89,13 @@ class OmeTiffTileWriter:
 
     max_block_bytes: int = 16 * 1024**2
 
-    def __init__(self, array: SliceableArray, resolution: float, channel_names: list[str] | None = None):
+    def __init__(
+        self,
+        array: SliceableArray,
+        resolution: float,
+        channel_names: list[str] | None = None,
+        is_rgb: bool | None = None,
+    ):
         """Class for writing large array-like images to pyramidal OME-TIFF tile-by-tile.
 
         Parameters
@@ -101,16 +107,26 @@ class OmeTiffTileWriter:
             Pixel size in um.
         channel_names: list of str, optional
             Channel names. Defaults to C0, C1, ... (or R, G, B for RGB images).
+        is_rgb: bool, optional
+            Whether the array is an interleaved RGB(A) image (Y, X, 3 or 4). None (default) guesses it from the shape:
+            any 3-D array whose last dimension is 3 or 4 is treated as RGB, which also matches a (C, Y, X) array with
+            X in (3, 4). Pass False for such multichannel arrays, True to require RGB (raises ValueError if the
+            shape is not (Y, X, 3) or (Y, X, 4)).
         """
         shape = tuple(int(s) for s in array.shape)
         if len(shape) not in (2, 3):
             msg = f"Expected array with (C, Y, X), (Y, X) or (Y, X, 3) shape, got {shape}."
             raise ValueError(msg)
+        if is_rgb is None:
+            is_rgb = guess_rgb(shape)
+        elif is_rgb and (len(shape) != 3 or shape[2] not in (3, 4)):
+            msg = f"is_rgb=True needs a (Y, X, 3) or (Y, X, 4) array, got shape {shape}."
+            raise ValueError(msg)
         self.array = array
         self.shape = shape
         self.dtype = np.dtype(array.dtype)
         self.resolution = resolution
-        self.is_rgb = guess_rgb(shape)
+        self.is_rgb = bool(is_rgb)
         if self.is_rgb:
             self.n_channels, self.image_shape, self.n_samples = 1, (shape[0], shape[1]), shape[2]
         elif len(shape) == 2:
@@ -183,6 +199,9 @@ class OmeTiffTileWriter:
         reader = DummyReader(
             resolution=self.resolution, channel_names=self.channel_names, shape=self.shape, dtype=self.dtype
         )
+        # the reader would guess RGB and the image shape from the array shape again; use this writer's decision
+        reader._is_rgb = self.is_rgb
+        reader._image_shape = self.image_shape
         writer = OmeTiffWriter(reader)
         tmp_output_file_name, output_file_name, options, _, _, as_uint8_, write_pyramid = writer._prepare_tiff(
             name=name,
@@ -371,6 +390,7 @@ def write_ome_tiff_from_tiles(
     as_uint8: bool = False,
     ome_name: str | None = None,
     overwrite: bool = False,
+    is_rgb: bool | None = None,
 ) -> Path:
     """Write a large array-like image to pyramidal OME-TIFF by streaming tiles.
 
@@ -401,6 +421,10 @@ def write_ome_tiff_from_tiles(
         Name written to the OME-XML metadata. Defaults to the file name.
     overwrite: bool
         Whether to overwrite an existing file. If False and the file exists, it is left untouched.
+    is_rgb: bool, optional
+        Whether the array is an interleaved RGB(A) image. None (default) guesses it from the shape (a 3-D array whose
+        last dimension is 3 or 4 is RGB, including a (C, Y, X) array with X in (3, 4)); False forces (C, Y, X)
+        channels; True requires a (Y, X, 3) or (Y, X, 4) array and raises ValueError otherwise.
 
     Returns
     -------
@@ -409,7 +433,7 @@ def write_ome_tiff_from_tiles(
     """
     path = Path(path)
     filename = path.name.replace(".ome.tiff", "")
-    writer = OmeTiffTileWriter(array, resolution=resolution, channel_names=channel_names)
+    writer = OmeTiffTileWriter(array, resolution=resolution, channel_names=channel_names, is_rgb=is_rgb)
     return writer.write(
         filename,
         path.parent,

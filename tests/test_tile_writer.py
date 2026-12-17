@@ -217,6 +217,45 @@ def test_write_rgb(tmp_path):
         assert tif.pages[0].compression == tifffile.COMPRESSION.JPEG
 
 
+def test_narrow_multichannel_is_not_rgb(tmp_path):
+    # (C, Y, X) with X == 4 looks like RGBA to the shape guess; is_rgb=False keeps it multichannel
+    array = np.random.default_rng(11).random((6, 300, 4), dtype=np.float32)
+    names = [f"ion {i}" for i in range(6)]
+    path = write_ome_tiff_from_tiles(
+        tmp_path / "test.ome.tiff", array, resolution=0.5, channel_names=names, tile_size=256, is_rgb=False
+    )
+    with tifffile.TiffFile(path) as tif:
+        assert tif.pages[0].compression != tifffile.COMPRESSION.JPEG  # float data cannot be jpeg
+        assert tif.pages[0].photometric == tifffile.PHOTOMETRIC.MINISBLACK
+        data = tif.series[0].asarray()
+        xml = tif.ome_metadata
+    np.testing.assert_array_equal(data, array)
+    assert all(f'Name="{name}"' in xml for name in names)
+    _assert_no_leftovers(tmp_path)
+    # without the override the shape is guessed as RGB(A), as before
+    assert OmeTiffTileWriter(array, resolution=0.5).is_rgb
+
+
+def test_is_rgb_override(tmp_path):
+    rgb = np.random.default_rng(12).integers(0, 255, (300, 260, 3), dtype=np.uint8)
+    assert OmeTiffTileWriter(rgb, resolution=1.0, is_rgb=True).is_rgb
+    # an RGB-shaped array written as 300 channels of 260 x 3 pixels
+    writer = OmeTiffTileWriter(rgb, resolution=1.0, is_rgb=False)
+    assert not writer.is_rgb and writer.n_channels == 300 and writer.image_shape == (260, 3)
+    path = write_ome_tiff_from_tiles(
+        tmp_path / "rgb.ome.tiff", rgb, resolution=1.0, tile_size=256, compression="deflate", is_rgb=True
+    )
+    reader, levels = _levels(path)
+    assert reader.is_rgb
+    np.testing.assert_array_equal(levels[0], rgb)
+    with tifffile.TiffFile(path) as tif:
+        assert tif.pages[0].photometric == tifffile.PHOTOMETRIC.RGB
+    # True must fit the shape
+    for shape in [(2, 64, 64), (64, 64), (64, 64, 5)]:
+        with pytest.raises(ValueError, match="is_rgb=True"):
+            write_ome_tiff_from_tiles(tmp_path / "bad.ome.tiff", np.zeros(shape, np.uint8), 1.0, is_rgb=True)
+
+
 def test_invalid_input(tmp_path):
     with pytest.raises(ValueError, match="channel names"):
         write_ome_tiff_from_tiles(tmp_path / "a.ome.tiff", np.zeros((2, 64, 64)), 1.0, channel_names=["a"])
