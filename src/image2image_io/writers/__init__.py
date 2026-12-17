@@ -20,6 +20,7 @@ from image2image_io.utils.utilities import (
 )
 from image2image_io.writers.merge_tiff_writer import MergeImages, MergeOmeTiffWriter
 from image2image_io.writers.ome_zarr_writer import OmeZarrWrapper, write_ome_zarr, write_ome_zarr_from_array
+from image2image_io.writers.tiff_tile_writer import OmeTiffTileWriter, write_ome_tiff_from_tiles
 from image2image_io.writers.tiff_writer import OmeTiffWrapper, OmeTiffWriter, Transformer
 
 if ty.TYPE_CHECKING:
@@ -33,6 +34,7 @@ ExportProgress = tuple[str, int, int, int, bool]
 
 __all__ = [
     "MergeOmeTiffWriter",
+    "OmeTiffTileWriter",
     "OmeTiffWrapper",
     "OmeTiffWriter",
     "OmeZarrWrapper",
@@ -44,6 +46,7 @@ __all__ = [
     "images_to_fusion",
     "images_to_ome_tiff",
     "images_to_ome_zarr",
+    "write_ome_tiff_from_tiles",
     "write_ome_zarr",
     "write_ome_zarr_from_array",
 ]

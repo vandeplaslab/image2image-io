@@ -103,6 +103,23 @@ write_ome_tiff_from_array(
 )
 ```
 
+Images too large to hold a full channel in memory (e.g. a zarr or dask array of shape (C, Y, X)) can be written tile by
+tile, which keeps memory use bounded by a few tiles. The output has the same structure as `write_ome_tiff_from_array`:
+
+```python
+import zarr
+from image2image_io.writers import write_ome_tiff_from_tiles
+
+array = zarr.open_array("path/to/large.zarr", mode="r")  # e.g. (200, 80000, 60000) float32
+write_ome_tiff_from_tiles(
+    "path/to/output.ome.tiff",
+    array,
+    resolution=0.5,  # resolution of the image in microns
+    channel_names=[f"C{i}" for i in range(array.shape[0])],
+    tile_size=1024,
+)
+```
+
 Writing and reading OME-Zarr stores is supported through the same reader interface:
 
 OME-Zarr stores written by this package use the Zarr format 3. Existing Zarr format 2 stores remain readable when supported by the Zarr 3 runtime.
