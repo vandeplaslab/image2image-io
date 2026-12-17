@@ -54,7 +54,7 @@ dependencies = [
     "pydantic>=2",
     "scikit-image",
     "SimpleITK",
-    "opencv-python",
+    "opencv-contrib-python-headless",
     "dicttoxml",
     "appdirs",
     "geojson",
