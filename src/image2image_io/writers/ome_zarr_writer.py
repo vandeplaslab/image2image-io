@@ -183,6 +183,7 @@ def create_ome_zarr(
     tile_size: int = 1024,
     fill_value: float = 0,
     sharding: bool = True,
+    shard_size: int | None = None,
     attributes: dict[str, ty.Any] | None = None,
     overwrite: bool = False,
     ome_name: str | None = None,
@@ -207,6 +208,10 @@ def create_ome_zarr(
         Value of pixels that are never written; blocks equal to it are not stored.
     sharding
         Group chunks into shard files.
+    shard_size
+        Shard side along y and x, a multiple of ``tile_size``. By default a shard holds up to 4x4
+        chunks and at most 16 MiB uncompressed. Match it to the blocks you write, so each shard is
+        written once.
     attributes
         Extra root attributes stored next to the ``ome`` metadata.
     overwrite
@@ -231,6 +236,9 @@ def create_ome_zarr(
     if len(shape) not in (2, 3):
         msg = f"Expected a (c, y, x) or (y, x) shape, got {shape}."
         raise ValueError(msg)
+    if shard_size is not None and (shard_size <= 0 or shard_size % tile_size):
+        msg = f"shard_size ({shard_size}) must be a positive multiple of tile_size ({tile_size})."
+        raise ValueError(msg)
     axes = "cyx" if len(shape) == 3 else "yx"
     n_channels = shape[0] if axes == "cyx" else 1
     channel_names = channel_names or [f"C{index}" for index in range(n_channels)]
@@ -241,9 +249,8 @@ def create_ome_zarr(
     root = zarr.open_group(str(output_path), mode="w", zarr_format=3)
     if attributes:
         root.attrs.update(attributes)
-    array = _create_level(
-        root, 0, tuple(shape), _get_chunks(tuple(shape), axes, tile_size), np.dtype(dtype), axes, fill_value, sharding
-    )
+    chunks = _get_chunks(tuple(shape), axes, tile_size)
+    array = _create_level(root, 0, tuple(shape), chunks, np.dtype(dtype), axes, fill_value, sharding, shard_size)
     datasets = [{"path": "0", "coordinateTransformations": _get_coordinate_transformations(axes, resolution, 0)[0]}]
     _set_ome_metadata(root, ome_name or output_path.name, axes, datasets, _get_omero_metadata(channel_names, None))
     return array
@@ -616,16 +623,28 @@ def _get_chunks(shape: tuple[int, ...], axes: str, tile_size: int) -> tuple[int,
 
 
 def _get_shards(
-    shape: tuple[int, ...], chunks: tuple[int, ...], axes: str, dtype: npt.DTypeLike
+    shape: tuple[int, ...],
+    chunks: tuple[int, ...],
+    axes: str,
+    dtype: npt.DTypeLike,
+    shard_size: int | None = None,
 ) -> tuple[int, ...] | None:
-    """Return a shard shape grouping y/x chunks, or None when a shard would hold a single chunk."""
-    chunk_bytes = math.prod(chunks) * np.dtype(dtype).itemsize
-    factor = min(_MAX_SHARD_FACTOR, max(1, math.isqrt(_MAX_SHARD_BYTES // chunk_bytes)))
-    shards = tuple(
-        chunk * min(factor, math.ceil(size / chunk)) if axis_name in "yx" else chunk
-        for axis_name, size, chunk in zip(axes, shape, chunks)
-    )
-    return None if shards == tuple(chunks) else shards
+    """Return a shard shape grouping y/x chunks, or None when a shard would hold a single chunk.
+
+    Without ``shard_size``, a shard holds up to 4x4 chunks and at most 16 MiB uncompressed.
+    """
+    factor = 0
+    if shard_size is None:
+        chunk_bytes = math.prod(chunks) * np.dtype(dtype).itemsize
+        factor = min(_MAX_SHARD_FACTOR, max(1, math.isqrt(_MAX_SHARD_BYTES // chunk_bytes)))
+    shards = []
+    for axis_name, size, chunk in zip(axes, shape, chunks):
+        if axis_name not in "yx":
+            shards.append(chunk)
+            continue
+        n_chunks = factor if shard_size is None else max(1, shard_size // chunk)
+        shards.append(chunk * min(n_chunks, math.ceil(size / chunk)))
+    return None if tuple(shards) == tuple(chunks) else tuple(shards)
 
 
 def _create_level(
@@ -637,13 +656,14 @@ def _create_level(
     axes: str,
     fill_value: float,
     sharding: bool,
+    shard_size: int | None = None,
 ) -> zarr.Array:
     """Create one pyramid level array, optionally sharded, named by its axes."""
     return root.create_array(
         name=str(index),
         shape=shape,
         chunks=chunks,
-        shards=_get_shards(shape, chunks, axes, dtype) if sharding else None,
+        shards=_get_shards(shape, chunks, axes, dtype, shard_size) if sharding else None,
         dtype=dtype,
         fill_value=fill_value,
         dimension_names=tuple(axes),

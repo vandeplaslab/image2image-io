@@ -124,6 +124,18 @@ def test_create_ome_zarr_streaming(tmp_path):
     assert scales == [[1.0, 2.0, 2.0], [1.0, 4.0, 4.0], [1.0, 8.0, 8.0]]
 
 
+def test_create_ome_zarr_shard_size(tmp_path):
+    """Test an explicit shard side, clipped to the array, and its validation."""
+    level0 = create_ome_zarr(tmp_path / "a.ome.zarr", shape=(2, 100, 40), dtype=np.float32, tile_size=16, shard_size=32)
+    assert level0.shards == (1, 32, 32)
+    level0 = create_ome_zarr(tmp_path / "b.ome.zarr", shape=(2, 100, 20), dtype=np.float32, tile_size=16, shard_size=64)
+    assert level0.shards == (1, 64, 32)  # x has 2 chunks
+    level0 = create_ome_zarr(tmp_path / "c.ome.zarr", shape=(64, 64), dtype=np.uint8, tile_size=16, shard_size=16)
+    assert level0.shards is None  # one chunk per shard
+    with pytest.raises(ValueError, match="multiple of tile_size"):
+        create_ome_zarr(tmp_path / "d.ome.zarr", shape=(64, 64), dtype=np.uint8, tile_size=16, shard_size=24)
+
+
 def test_create_ome_zarr_existing(tmp_path):
     """Test that an existing store is only replaced with ``overwrite``."""
     path = tmp_path / "exists.ome.zarr"
