@@ -297,7 +297,7 @@ def _mean_by_2(plane: np.ndarray, workers: int = 1) -> np.ndarray:
     def reduce(start: int, stop: int) -> None:
         view = plane[start:stop, :cols]
         # for 8/16-bit unsigned data the sum of four values is exact and >> 2 truncates like astype
-        total = view[0::2, 0::2].astype(np.uint32 if exact_integers else np.float64)
+        total: np.ndarray = view[0::2, 0::2].astype(np.uint32 if exact_integers else np.float64)
         total += view[0::2, 1::2]
         total += view[1::2, 0::2]
         total += view[1::2, 1::2]
@@ -477,12 +477,13 @@ def _build_levels(
                         break
                     start = row0 // 2**level
                     target = (slice(start, start + band.shape[0]),) + (slice(None),) * (band.ndim - 1)
-                    array[target if channel is None else (channel, *target)] = band
+                    region: tuple[int | slice, ...] = target if channel is None else (channel, *target)
+                    array[region] = band
     logger.bind(src="CZI").trace(f"Built {n_levels} down-sampled level(s) in {timer()}")
     if on_level is not None:
         for level, array in enumerate(arrays, start=1):
             on_level(level, array)
-    return [da.from_zarr(array) for array in arrays]
+    return [da.from_zarr(array) for array in arrays]  # type: ignore[no-untyped-call]
 
 
 def _build_coarse_levels_in_background(
@@ -499,7 +500,7 @@ def _build_coarse_levels_in_background(
         pending.append(_PendingLevel(shape, base.dtype))
 
     arrays = [
-        da.from_array(
+        da.from_array(  # type: ignore[no-untyped-call]
             level,
             chunks=_coarse_chunks(level.shape, index.is_rgb, tile_size),
             name=f"czi-{token}-pending-{i}",
@@ -585,7 +586,9 @@ def get_czi_lazy_pyramid(
     for factor in factors:
         level = CziLevelArray(index, factor)
         # explicit name, otherwise dask tries to tokenize (pickle) the open file
-        pyramid.append(da.from_array(level, chunks=level.chunks(chunk_size), name=f"czi-{token}-{factor}"))
+        pyramid.append(
+            da.from_array(level, chunks=level.chunks(chunk_size), name=f"czi-{token}-{factor}")  # type: ignore[no-untyped-call]
+        )
     if not has_internal_pyramid and _n_coarse_levels(pyramid[0].shape, index.is_rgb, tile_size) > 0:
         if store_factory is None:
             from image2image_io._zarr import TempStore

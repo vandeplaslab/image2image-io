@@ -59,9 +59,11 @@ def test_get_int_dtype(value, expected):
     assert get_int_dtype(value) == expected
 
 
-def test_get_int_dtype_raises_for_large_value():
+@pytest.mark.parametrize("value", [np.iinfo(np.int32).max + 1, np.iinfo(np.uint32).max + 1])
+def test_get_int_dtype_raises_for_large_value(value):
+    # values above the int32 limit would overflow the int32 mask
     with pytest.raises(ValueError, match="Too many shapes"):
-        get_int_dtype(np.iinfo(np.uint32).max + 1)
+        get_int_dtype(value)
 
 
 def test_geojson_to_numpy_handles_multipoint_and_linestring():

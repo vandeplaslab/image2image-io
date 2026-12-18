@@ -338,3 +338,27 @@ def test_tiff_pyramid_levels_are_ordered_and_keep_native_tiles(tmp_path, rgb):
     reader = get_simple_reader(path)
     assert [array.chunksize for array in reader.pyramid] == [tile_chunks] * 3
     np.testing.assert_array_equal(reader.pyramid[0].compute(), image)
+
+
+def test_rgb_channel_names_are_r_g_b(tmp_path):
+    """Split RGB channels are named R, G, B."""
+    array = np.zeros((32, 32, 3), dtype=np.uint8)
+    reader = ArrayImageReader(tmp_path / "rgb.npy", array)
+    assert reader.is_rgb
+    assert reader.get_channel_names(split_rgb=True) == ["R", "G", "B"]
+    assert reader.get_channel_names(split_rgb=False) == ["RGB"]
+
+
+def test_tifftag_xy_pixel_sizes_reads_y_resolution(tmp_path):
+    """The y pixel size comes from YResolution, not XResolution."""
+    import tifffile
+
+    from image2image_io.readers.tiff_utils import tifftag_xy_pixel_sizes
+
+    path = tmp_path / "anisotropic.tiff"
+    # 2000 and 5000 pixels per cm -> 5 and 2 um per pixel
+    tifffile.imwrite(path, np.zeros((16, 16), dtype=np.uint8), resolution=(2000, 5000), resolutionunit="CENTIMETER")
+    with tifffile.TiffFile(path) as tif:
+        x_um, y_um = tifftag_xy_pixel_sizes(tif, 0, 0)
+    assert x_um == pytest.approx(5.0)
+    assert y_um == pytest.approx(2.0)

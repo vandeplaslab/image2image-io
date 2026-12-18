@@ -16,7 +16,7 @@ import dask.array as da
 import numpy as np
 import zarr
 from czifile import CziFile as _CziFile
-from czifile import DimensionEntryDV1, DirectoryEntryDV
+from czifile import DimensionEntryDV1, DirectoryEntryDV, SubBlockSegment
 from koyo.timer import MeasureTimer
 from loguru import logger
 from tifffile import create_output
@@ -32,7 +32,9 @@ logger = logger.bind(src="CZI")
 class CziFile(_CziFile):
     """Sub-class of CziFile with added functionality to only read certain channels."""
 
-    def asarray_alt(self, resize=True, order=0, out=None, max_workers=None):
+    def asarray_alt(
+        self, resize: bool = True, order: int = 0, out: ty.Any = None, max_workers: int | None = None
+    ) -> ty.Any:
         """Return image data from file(s) as numpy array.
 
         Parameters
@@ -63,7 +65,13 @@ class CziFile(_CziFile):
         # each other's read-modify-write cycle.
         write_lock = Lock() if max_workers > 1 else None
 
-        def func(directory_entry, resize=resize, order=order, start=self.start, out=out):
+        def func(
+            directory_entry: DirectoryEntryDV,
+            resize: bool = resize,
+            order: int = order,
+            start: tuple[int, ...] = self.start,
+            out: ty.Any = out,
+        ) -> None:
             """Read, decode, and copy subblock data."""
             subblock = directory_entry.data_segment()
             tile = subblock.data(resize=resize, order=order)
@@ -126,7 +134,7 @@ class CziFile(_CziFile):
 
         with MeasureTimer() as timer:
             self.as_tzcyx0_array(out=out, max_workers=cpu_count() if CONFIG.multicore else 1)
-            z_array = da.squeeze(da.from_zarr(zarr.open(zarr_fp)[str(pyramid_seq)]))
+            z_array = da.squeeze(da.from_zarr(out))  # type: ignore[no-untyped-call]
             dask_pyr.append(z_array)
         logger.trace(f"Loaded data in {timer()} to shape {z_array.shape}")
 
@@ -149,14 +157,14 @@ class CziFile(_CziFile):
                 zres_array = zarr.create_array(
                     store=zres,
                     shape=z_array_ds.shape,
-                    chunks=z_array_ds.chunksize,
+                    chunks=tuple(int(c) for c in z_array_ds.chunksize),
                     dtype=z_array_ds.dtype,
                     name="0",
                     overwrite=True,
                     zarr_format=3,
                 )
-                da.store(z_array_ds, zres_array)
-                dask_pyr.append(da.squeeze(da.from_zarr(zres_array)))
+                da.store(z_array_ds, zres_array)  # type: ignore[arg-type]
+                dask_pyr.append(da.squeeze(da.from_zarr(zres_array)))  # type: ignore[no-untyped-call]
             logger.trace(f"Down-sampled {ds_factor} in {timer()} to shape {z_array_ds.shape}")
         return dask_pyr
 
@@ -214,7 +222,7 @@ class CziFile(_CziFile):
         """Return True if the image is RGB."""
         return "0" in self.axes and self.shape[self.axes.index("0")] > 1
 
-    def as_tzcyx0_array(self, *args, **kwargs) -> np.ndarray:
+    def as_tzcyx0_array(self, *args: ty.Any, **kwargs: ty.Any) -> np.ndarray:
         """Return image data as numpy array with axes TZCYX0."""
         data = self.asarray_alt(*args, **kwargs)
         tzcyx0_axis_indices = []
@@ -248,11 +256,11 @@ class CziFile(_CziFile):
         else:
             data = np.transpose(data, tzcyx0_axis_indices)
         data.shape = data.shape[:6]
-        return data
+        return np.asarray(data)
 
-    def _get_scale(self, dimension: str, multiplier: float = 1.0):
+    def _get_scale(self, dimension: str, multiplier: float = 1.0) -> float:
         scale_element = self._metadata_xml.find(f'.//Metadata/Scaling/Items/Distance[@Id="{dimension}"]/Value')
-        if scale_element is not None:
+        if scale_element is not None and scale_element.text is not None:
             scale = float(scale_element.text)
             if scale > 0:
                 return scale * multiplier
@@ -271,11 +279,11 @@ class CziFile(_CziFile):
 
 class CziSceneFile(CziFile):
     @staticmethod
-    def get_num_scenes(path: str | Path, *args, **kwargs) -> int:
+    def get_num_scenes(path: str | Path, *args: ty.Any, **kwargs: ty.Any) -> int:
         """Get the number of scenes."""
         with _CziFile(path, *args, **kwargs) as czi_file:
             if "S" in czi_file.axes:
-                return czi_file.shape[czi_file.axes.index("S")]
+                return int(czi_file.shape[czi_file.axes.index("S")])
             return 1
 
     def __init__(self, path: str | Path, scene_index: int, *args: ty.Any, **kwargs: ty.Any):
@@ -298,7 +306,7 @@ class CziSceneFile(CziFile):
         if len(scene_indices) == 0:
             return 0
         assert len(scene_indices) == 1
-        return scene_indices.pop()
+        return int(scene_indices.pop())
 
 
 def czi_tile_grayscale(rgb_image):
@@ -336,7 +344,7 @@ def get_level_blocks(czi: CziFile) -> dict:
     return level_blocks
 
 
-def _get_dimension_entry(data_segment, dimension: str) -> DimensionEntryDV1 | None:
+def _get_dimension_entry(data_segment: SubBlockSegment, dimension: str) -> DimensionEntryDV1 | None:
     """Return the CZI dimension entry for a data segment."""
     for dimension_entry in data_segment.dimension_entries:
         if dimension_entry.dimension == dimension:
@@ -383,7 +391,7 @@ def _get_plane_indices(czi: CziFile, channel_index: int | None) -> dict[str, int
     return plane_indices
 
 
-def _entry_contains_plane(data_segment, plane_indices: dict[str, int]) -> bool:
+def _entry_contains_plane(data_segment: SubBlockSegment, plane_indices: dict[str, int]) -> bool:
     """Return whether a CZI subblock intersects the requested non-spatial plane."""
     for dimension, index in plane_indices.items():
         dimension_entry = _get_dimension_entry(data_segment, dimension)
@@ -413,7 +421,7 @@ def _get_czi_channel_count(czi: CziFile) -> int:
     return int(czi.shape[czi.axes.index("C")])
 
 
-def _extract_spatial_tile(czi: CziFile, data_segment, channel_index: int | None) -> np.ndarray:
+def _extract_spatial_tile(czi: CziFile, data_segment: SubBlockSegment, channel_index: int | None) -> np.ndarray:
     """Read a spatial tile from a CZI subblock without expanding the full dataset."""
     data = data_segment.data(resize=False)
     is_rgb = czi.is_rgb

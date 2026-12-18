@@ -371,7 +371,9 @@ def _prepare_bbox(
     return left, right, top, bottom
 
 
-def _apply_bbox(array: np.ndarray, left: int, right: int, top: int, bottom: int, channel_axis: int) -> np.ndarray:
+def _apply_bbox(
+    array: np.ndarray, left: int, right: int, top: int, bottom: int, channel_axis: int | None
+) -> np.ndarray:
     if array.ndim == 2:
         array = array[top:bottom, left:right]
     elif array.ndim == 3:
@@ -397,7 +399,7 @@ def _prepare_bbox_mask(image_shape: tuple[int, int], left: int, right: int, top:
 
 def _prepare_polygon(
     yx: np.ndarray, inv_resolution: float, image_shape: tuple[int, int], multiply: bool = True
-) -> np.ndarray:
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
     """Prepare polygon."""
     inv_resolution = inv_resolution if multiply else 1
     # reverse yx to xy
@@ -418,7 +420,7 @@ def _prepare_polygon(
     return xy, (left, right, top, bottom)
 
 
-def _prepare_polygon_mask(image_shape: np.ndarray, xy: np.ndarray) -> np.ndarray:
+def _prepare_polygon_mask(image_shape: tuple[int, int], xy: np.ndarray) -> np.ndarray:
     """Prepare polygon mask."""
     import cv2
 
@@ -427,7 +429,7 @@ def _prepare_polygon_mask(image_shape: np.ndarray, xy: np.ndarray) -> np.ndarray
     return mask.astype(bool)
 
 
-def _apply_mask(array: np.ndarray, mask: np.ndarray, channel_axis: int) -> np.ndarray:
+def _apply_mask(array: np.ndarray, mask: np.ndarray, channel_axis: int | None) -> np.ndarray:
     if array.ndim == 2:
         array = array.copy()
         array[~mask] = 0
