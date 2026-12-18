@@ -52,6 +52,15 @@ class Config(BaseConfig):
             "in_app": True,
         },
     )
+    use_fastslide: bool = Field(
+        False,
+        title="Use fastslide for whole-slide images",
+        description="Read Aperio (.svs) and Hamamatsu (.ndpi) images with fastslide, if installed. Faster for"
+        " JPEG-compressed brightfield slides.",
+        json_schema_extra={
+            "in_app": True,
+        },
+    )
     split_rgb: bool = Field(
         True,
         title="Split RGB image by channel",

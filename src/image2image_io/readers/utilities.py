@@ -32,7 +32,8 @@ def tifffile_to_dask(im_fp: str | Path, largest_series: int) -> list[da.Array]:
     logger.trace(f"Loaded OME-TIFF data in {timer()}")
     with MeasureTimer() as timer:
         if isinstance(imdata, Group):
-            imdata = [da.from_zarr(imdata[z]) for z in imdata.array_keys()]
+            # zarr does not guarantee key order, so sort levels numerically (0 = full resolution)
+            imdata = [da.from_zarr(imdata[z]) for z in sorted(imdata.array_keys(), key=int)]
         else:
             imdata = [da.from_zarr(imdata)]
     logger.trace(f"Converted OME-TIFF data to dask in {timer()}")

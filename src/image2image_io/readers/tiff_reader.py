@@ -24,7 +24,6 @@ from image2image_io.readers.tiff_utils import (
     tifftag_xy_pixel_sizes,
 )
 from image2image_io.readers.utilities import get_tifffile_info, tifffile_to_dask
-from image2image_io.utils.utilities import guess_rgb
 
 logger = logger.bind(src="Tiff")
 
@@ -68,19 +67,12 @@ class TiffImageReader(BaseReader):
         return n_channels
 
     def get_dask_pyr(self) -> list:
-        """Get instance of Dask pyramid."""
-        d_pyr = tifffile_to_dask(self.path, self.series_index)
-        channel_axis, _ = self.get_channel_axis_and_n_channels(shape=d_pyr[0].shape)
-        if self.is_rgb and guess_rgb(d_pyr[0].shape):
-            d_pyr[0] = d_pyr[0].rechunk((2048, 2048, 1))
-        elif len(d_pyr[0].shape) > 2:
-            if channel_axis == 0:
-                d_pyr[0] = d_pyr[0].rechunk((1, 2048, 2048))
-            else:
-                d_pyr[0] = d_pyr[0].rechunk((2048, 2048, 1))
-        else:
-            d_pyr[0] = d_pyr[0].rechunk((2048, 2048))
-        return d_pyr
+        """Get instance of Dask pyramid.
+
+        Levels keep the file's native tile chunks: merging tiles into larger chunks (or splitting RGB samples
+        into separate chunks) makes every crop decode far more tiles than it needs.
+        """
+        return tifffile_to_dask(self.path, self.series_index)
 
     def _get_im_res(self) -> float:
         if Path(self.path).suffix.lower() in [".scn", ".ndpi"]:
