@@ -31,7 +31,7 @@ GJ_SHAPE_TYPE_NAME = {
 }
 
 
-def get_int_dtype(value: int) -> np.dtype:
+def get_int_dtype(value: int) -> type[np.integer]:
     """Determine appropriate bit precision for indexed image.
 
     Parameters
@@ -42,13 +42,14 @@ def get_int_dtype(value: int) -> np.dtype:
     Returns
     -------
     dtype:np.dtype
-        Appropriate data type for the number of masks.
+        Appropriate data type for the number of masks. Above uint16 this is int32 (not uint32), because OpenCV
+        before version 5 cannot draw into unsigned 32-bit arrays.
     """
     if value <= np.iinfo(np.uint8).max:
         return np.uint8
     if value <= np.iinfo(np.uint16).max:
         return np.uint16
-    if value <= np.iinfo(np.uint32).max:
+    if value <= np.iinfo(np.int32).max:
         return np.int32
     raise ValueError("Too many shapes")
 
@@ -243,7 +244,7 @@ def numpy_to_geojson(
     return shape_gj, shape_np
 
 
-def shape_reader(shape_data: list, **kwargs: ty.Any) -> tuple[dict, dict, bool]:
+def shape_reader(shape_data: list, **kwargs: ty.Any) -> tuple[list[dict], list[dict], bool]:
     """Read shape data for transformation.
 
     Shape data is stored as numpy arrays for operations but also as GeoJSON
@@ -306,7 +307,7 @@ def shape_reader(shape_data: list, **kwargs: ty.Any) -> tuple[dict, dict, bool]:
     return shapes_gj, shapes_np, is_points
 
 
-def scale_shape_coordinates(poly: dict, scale_factor: float):
+def scale_shape_coordinates(poly: dict, scale_factor: float) -> dict:
     """
     Scale coordinates by a factor.
 
@@ -328,7 +329,7 @@ def scale_shape_coordinates(poly: dict, scale_factor: float):
     return poly
 
 
-def invert_nonrigid_transforms(itk_transforms: list):
+def invert_nonrigid_transforms(itk_transforms: list) -> list:
     """Check list of sequential ITK transforms for non-linear (i.e., bspline) transforms.
 
     Transformations need to be inverted to transform from moving to fixed space as transformations
@@ -448,7 +449,7 @@ def invert_nonrigid_transforms(itk_transforms: list):
 #     return np.stack(tformed_pts)
 
 
-def get_all_shape_coords(shapes: list):
+def get_all_shape_coords(shapes: list) -> np.ndarray:
     """Get all shape coordinates from a list of shapes."""
     return np.vstack([np.squeeze(sh["geometry"]["coordinates"][0]) for sh in shapes])
 
@@ -456,7 +457,7 @@ def get_all_shape_coords(shapes: list):
 # code below is for managing transforms as masks rather than point sets
 # will probably not reimplement, if segmentation data can is expressed
 # as a mask, it can be transformed as an image (using attachment_modality)
-def approx_polygon_contour(mask: np.ndarray, percent_arc_length=0.01):
+def approx_polygon_contour(mask: np.ndarray, percent_arc_length: float = 0.01) -> np.ndarray:
     """
     Approximate binary mask contours to polygon vertices using cv2.
 
@@ -477,7 +478,7 @@ def approx_polygon_contour(mask: np.ndarray, percent_arc_length=0.01):
     contours, _hierarchy = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
 
     if len(contours) > 1:
-        contours = [contours[np.argmax([cnt.shape[0] for cnt in contours])]]
+        contours = [contours[int(np.argmax([cnt.shape[0] for cnt in contours]))]]
 
     epsilon = percent_arc_length * cv2.arcLength(contours[0], True)
     approx = cv2.approxPolyDP(contours[0], epsilon, True)

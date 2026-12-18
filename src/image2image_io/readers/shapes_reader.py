@@ -120,7 +120,7 @@ def napari_to_shapes_data(name: str, data: list[np.ndarray], shapes: list[str]) 
     return shape_data
 
 
-def read_data(path: Path) -> tuple[list, dict[str, np.ndarray | str], bool]:
+def read_data(path: Path) -> tuple[list, list, bool]:
     """Read data."""
     if path.suffix.lower() in [".json", ".geojson"]:
         geojson_data, shape_data, is_points = read_geojson(path)
@@ -149,7 +149,8 @@ class ShapesReader(BaseReader):
         super().__init__(path, key=key, auto_pyramid=auto_pyramid)
         self.coordinate_convention = coordinate_convention
         if not init:
-            self.geojson_data, self.shape_data = [], []
+            self.geojson_data: list = []
+            self.shape_data: list = []
             return
         self.geojson_data, self.shape_data, is_points = read_data(self.path)
         self.display_type = "points" if is_points else None
@@ -247,9 +248,9 @@ class ShapesReader(BaseReader):
         """
         import cv2
 
-        dtype = np.uint8
+        dtype: type[np.integer] = np.uint8
         if with_index:
-            dtype = get_int_dtype(len(self.shape_data))  # type: ignore[assignment]
+            dtype = get_int_dtype(len(self.shape_data))
         mask = np.zeros(output_size[::-1], dtype=dtype)
         shapes = self.shape_data
         for idx, sh in enumerate(tqdm(shapes, desc="Drawing shapes", leave=False, miniters=1000, disable=silent)):
@@ -353,7 +354,7 @@ class ShapesReader(BaseReader):
 
         return [Polygon(s["array"]) for s in self.shape_data]
 
-    def to_table(self):
+    def to_table(self) -> pl.DataFrame:
         """Convert to table."""
         data = []
         # iterate over shapes
@@ -364,9 +365,9 @@ class ShapesReader(BaseReader):
         if not data:
             return pl.DataFrame(schema={"x": pl.Float32, "y": pl.Float32, "shape": pl.String})
         # concatenate all arrays
-        data = np.concatenate(data)
+        array = np.concatenate(data)
         # create DataFrame
-        return pl.DataFrame(data, schema=["x", "y", "shape"], orient="row").with_columns(
+        return pl.DataFrame(array, schema=["x", "y", "shape"], orient="row").with_columns(
             pl.col("x").cast(pl.Float32),
             pl.col("y").cast(pl.Float32),
         )
@@ -377,7 +378,7 @@ class ShapesReader(BaseReader):
         df.write_csv(path)
         return Path(path)
 
-    @property
+    @property  # type: ignore[misc]
     def shape(self) -> tuple[int, ...]:
         """Return shape of data."""
         if hasattr(self, "shape_data"):

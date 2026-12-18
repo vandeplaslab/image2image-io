@@ -31,7 +31,7 @@ def get_image(array_or_reader: np.ndarray | BaseImzyReader) -> np.ndarray:
     """Return image for the array/image."""
     if not isinstance(array_or_reader, np.ndarray):
         array_or_reader = array_or_reader.reshape(array_or_reader.get_tic())
-    return array_or_reader.astype(np.float32)  # type: ignore[no-any-return]
+    return array_or_reader.astype(np.float32)
 
 
 class CoordinateImagerMixin:
@@ -55,7 +55,7 @@ class CoordinateImagerMixin:
         return array
 
 
-class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[misc]
+class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[override]
     """Reader for data that has defined coordinates."""
 
     def __init__(
@@ -77,7 +77,7 @@ class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[
         self.reader = None if isinstance(array_or_reader, np.ndarray) else array_or_reader
         self.allow_extraction = self.reader is not None
         self._is_rgb = False
-        self._array_dtype = np.float32  # type: ignore[assignment]
+        self._array_dtype = np.float32
 
         self.data = data or {}
         if self.name not in self.data:
@@ -87,7 +87,7 @@ class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[
         set_dimensions(self)
 
     @property
-    def _channel_names(self) -> list[str]:
+    def _channel_names(self) -> list[str]:  # type: ignore[override]
         return list(self.data.keys())
 
     @property
@@ -108,7 +108,8 @@ class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[
         CONFIG.trace(f"Extracting {len(mzs)} ion images from {self.path.name} ({self.name})")
 
         with MeasureTimer() as timer:
-            images = self.reader.get_ion_images(mzs, ppm=ppm)
+            # `self.reader` holds the imzy reader here, not the reader name defined on `BaseReader`
+            images = ty.cast("BaseImzyReader", self.reader).get_ion_images(mzs, ppm=ppm)
         CONFIG.trace(f"Extracted {len(mzs)} ion images in {timer}")
 
         labels = []
@@ -149,7 +150,7 @@ class CoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[
         return [self.preprocessor("", self.data[name])]
 
 
-class LazyCoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[misc]
+class LazyCoordinateImageReader(BaseReader, CoordinateImagerMixin):  # type: ignore[override]
     """Lazy coordinate image reader."""
 
     lazy = True

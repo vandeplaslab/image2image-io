@@ -117,7 +117,7 @@ class BaseReader:
     def scene_index(self) -> int:
         """Return scene index."""
         if self.reader_kws and "scene_index" in self.reader_kws:
-            return self.reader_kws["scene_index"]
+            return int(self.reader_kws["scene_index"])
         return 0
 
     @property
@@ -168,13 +168,13 @@ class BaseReader:
     @property
     def channel_names(self) -> list[str]:
         """Return channel names."""
-        return self._channel_names
+        return self._channel_names or []
 
     def get_channel_names(self, split_rgb: bool | None = None) -> list[str]:
         """Get channel names."""
         split_rgb = split_rgb if split_rgb is not None else CONFIG.split_rgb
         if self.is_rgb:
-            return ["R", "B", "B"] if split_rgb else ["RGB"]
+            return ["R", "G", "B"] if split_rgb else ["RGB"]
         return self.channel_names
 
     @property
@@ -191,11 +191,11 @@ class BaseReader:
         if not isinstance(value, list):
             value = list(value)
         assert len(value) <= len(
-            self._channel_names
-        ), f"Too many channels selected: {len(value)} > {len(self._channel_names)}"
+            self.channel_names
+        ), f"Too many channels selected: {len(value)} > {len(self.channel_names)}"
         assert max(value) < len(
-            self._channel_names
-        ), f"Channel index out of range: {max(value)} > {len(self._channel_names)}"
+            self.channel_names
+        ), f"Channel index out of range: {max(value)} > {len(self.channel_names)}"
         self._channel_ids = value
 
     @property
@@ -360,7 +360,7 @@ class BaseReader:
 
     @staticmethod
     def _process_thumbnail(
-        image, scale: tuple[float, float], max_size: int = 2048
+        image: ty.Any, scale: tuple[float, float], max_size: int = 2048
     ) -> tuple[np.ndarray, tuple[float, float]]:
         """Process thumbnail image."""
         from image2image_io.utils.utilities import get_shape_of_image, resize
@@ -433,7 +433,7 @@ class BaseReader:
         return array_, (left, right, top, bottom)
 
     def crop_polygon_iter(
-        self, yx: np.ndarraym, multiply: bool = True
+        self, yx: np.ndarray, multiply: bool = True
     ) -> ty.Generator[tuple[np.ndarray | None, tuple[int, int, int, int]], None, None]:
         """Polygon iterator."""
         # Prepare polygon coordinates
@@ -492,7 +492,7 @@ class BaseReader:
 
     def mask_region(
         self, bbox_or_yx: np.ndarray | tuple[int, int, int, int]
-    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    ) -> tuple[np.ndarray, tuple[int, int, int, int] | str]:
         """Crop region."""
         if isinstance(bbox_or_yx, tuple) and len(bbox_or_yx) == 4:
             return self.mask_bbox(*bbox_or_yx)
@@ -516,7 +516,7 @@ class BaseReader:
         array: np.ndarray | None = None,
         multiply: bool = True,
         apply: bool = True,
-    ) -> tuple[np.ndarray, str]:
+    ) -> tuple[np.ndarray, tuple[int, int, int, int]]:
         """Create a mask for the bounding box."""
         # Get the array from the pyramid or use the provided one
         array = self.pyramid[0] if array is None else array
@@ -539,7 +539,7 @@ class BaseReader:
         bottom: int,
         multiply: bool = True,
         apply: bool = True,
-    ) -> ty.Generator[tuple[np.ndarray | None, str], None, None]:
+    ) -> ty.Generator[tuple[np.ndarray | None, tuple[int, int, int, int]], None, None]:
         """Crop the image by iterating over each channel."""
         # Prepare bounding box coordinates
         left, right, top, bottom = _prepare_bbox(left, right, top, bottom, self.inv_resolution, multiply=multiply)
@@ -602,9 +602,9 @@ class BaseReader:
     ) -> ty.Generator[tuple[np.ndarray | None, str], None, None]:
         """Polygon iterator."""
         # Prepare polygon coordinates
-        xy, (left, right, top, bottom) = _prepare_polygon(yx, self.inv_resolution, self.image_shape, multiply=multiply)
+        xy, _ = _prepare_polygon(yx, self.inv_resolution, self.image_shape, multiply=multiply)
         hash_str = _hash_bbox_or_polygon(yx=yx)
-        yield None, (left, right, top, bottom)
+        yield None, hash_str
         mask = None
         # Iterate over each channel and apply the mask
         for channel_id in range(self.n_channels):
@@ -659,13 +659,13 @@ class BaseReader:
             shape = self.shape
         channel_axis, _n_channels = self.get_channel_axis_and_n_channels(shape)
         if channel_axis is None or (self.is_rgb and not CONFIG.split_rgb):
-            return shape[:2]
+            return shape[0], shape[1]
         if channel_axis == 0:
-            return shape[1:]
+            return shape[1], shape[2]
         if channel_axis == 1:
             return shape[0], shape[2]
         if channel_axis == 2:
-            return shape[:2]
+            return shape[0], shape[1]
         raise ValueError(f"Array has unsupported shape: {shape}")
 
     def get_channel(self, index: int, pyramid: int = 0, split_rgb: bool | None = None) -> np.ndarray:
@@ -808,6 +808,7 @@ class DummyReader(BaseReader):
         self._array_dtype = dtype
         self.shape = shape
 
+    @property
     def pyramid(self) -> list[np.ndarray]:
         """Pyramid."""
         return []

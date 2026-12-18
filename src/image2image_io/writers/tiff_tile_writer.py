@@ -280,7 +280,7 @@ class OmeTiffTileWriter:
         dtype: np.dtype,
         options: dict[str, ty.Any],
         subifds: int | None,
-        description: str,
+        description: bytes,
     ) -> None:
         """Write one channel page and its sub-resolutions."""
         msg = f"Writing image for channel={channel_name} ({channel_index})"

@@ -26,6 +26,9 @@ from image2image_io.readers.tiff_reader import TiffImageReader
 from image2image_io.utils.utilities import get_yx_coordinates_from_shape, reshape, reshape_batch
 from image2image_io.wrapper import ImageWrapper
 
+if ty.TYPE_CHECKING:
+    from image2image_io.readers.points_reader import PointsReader
+
 __all__ = [
     "ArrayImageReader",
     "BaseReader",
@@ -146,7 +149,7 @@ def read_data(
 ) -> tuple[ImageWrapper, list[str], dict[Path, Path]]:
     """Read image data."""
     path = Path(path)
-    path = sanitize_read_path(path)  # type: ignore[assignment]
+    path = sanitize_read_path(path)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
 
@@ -194,14 +197,14 @@ def get_key(path: Path, scene_index: int | None = None) -> str:
 def is_supported(path: PathLike, raise_on_error: bool = True) -> bool:
     """Check whether the file is supported."""
     path = Path(path)
-    path = sanitize_read_path(path, raise_on_error)  # type: ignore[assignment]
+    path = sanitize_read_path(path, raise_on_error)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
     return path is not None
 
 
 def get_reader(
-    path: Path,
+    path: PathLike,
     split_czi: bool | None = None,
     split_roi: bool | None = None,
     quick: bool = False,
@@ -209,7 +212,7 @@ def get_reader(
 ) -> tuple[Path, dict[str, BaseReader]]:
     """Get reader for the specified path."""
     path = Path(path)
-    path = sanitize_read_path(path)  # type: ignore[assignment]
+    path = sanitize_read_path(path)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
 
@@ -285,7 +288,7 @@ def get_reader(
             path, readers = _read_shapes(path)
         else:
             CONFIG.trace(f"Reading points file: {path}")
-            path, readers = _read_points(path)  # type: ignore
+            path, readers = _read_points(path)
     else:
         raise UnsupportedFileFormatError(f"Unsupported file format: '{suffix}'")
     return path, readers
@@ -331,7 +334,7 @@ def _read_shapes(path: PathLike) -> tuple[Path, dict[str, ShapesReader]]:
     return path, {path.name: ShapesReader(path, key=key)}
 
 
-def _read_points(path: PathLike) -> tuple[Path, dict[str, ShapesReader]]:
+def _read_points(path: PathLike) -> tuple[Path, dict[str, PointsReader]]:
     """Read GeoJSON file."""
     from image2image_io.readers.points_reader import PointsReader
 
@@ -455,7 +458,7 @@ def _read_npy_coordinates(path: PathLike) -> tuple[Path, dict[str, CoordinateIma
     return path, {path.name: CoordinateImageReader(path, x, y, array_or_reader=image, key=key)}
 
 
-def _read_npz_coordinates(path: PathLike) -> tuple[Path, dict[str, CoordinateImageReader]]:
+def _read_npz_coordinates(path: PathLike) -> tuple[Path, dict[str, ArrayImageReader]]:
     """Read data from npy file."""
     from image2image_io.readers.array_reader import ArrayImageReader
 
@@ -847,7 +850,7 @@ def _read_scils_reader(path: PathLike) -> tuple[Path, dict[str, CoordinateImageR
     assert path.suffix.lower() in SCILS_EXTENSIONS, "Only .sbd and .slx files are supported"
 
     reader = get_reader(path)
-    path = reader.path  # always refer to the .sbd file
+    path = Path(reader.path)  # always refer to the .sbd file
     x = reader.x_coordinates
     x = x - np.min(x)  # minimized
     y = reader.y_coordinates
@@ -865,7 +868,7 @@ def get_czi_metadata(path: PathLike) -> dict[str, dict[str, ty.Any]]:
     path = Path(path)
     assert path.suffix == ".czi", "Only .czi files are supported"
 
-    metadata = {}
+    metadata: dict[str, dict[str, ty.Any]] = {}
     n = CziSceneFile.get_num_scenes(path)
     if n == 1:
         metadata[get_key(path)] = {"path": path, "scene_index": None}

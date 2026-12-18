@@ -6,9 +6,11 @@ https://github.com/NHPatterson/napari-imsmicrolink/blob/master/src/napari_imsmic
 
 from __future__ import annotations
 
+import typing as ty
+
 from koyo.typing import PathLike
 from ome_types.model import OME
-from tifffile import TiffFile
+from tifffile import TiffFile, TiffPage
 
 
 def get_n_series(path: PathLike) -> int:
@@ -26,18 +28,17 @@ def qptiff_channel_names(tif: TiffFile, series_index: int = 0) -> list[str]:
     if not pages:
         return channel_names
     for index, page in enumerate(pages):
+        assert isinstance(page, TiffPage), "Expected a TIFF page with tags"
         xml = page.tags["ImageDescription"].value
         xml_dict = xmlstr_to_dict(xml)
         if "PerkinElmer-QPI-ImageDescription" in xml_dict:
             xml_dict = xml_dict["PerkinElmer-QPI-ImageDescription"]
-            channel_name = []
+            parts = []
             if "Biomarker" in xml_dict:
-                channel_name.append(xml_dict["Biomarker"])
+                parts.append(xml_dict["Biomarker"])
             if "Name" in xml_dict:
-                channel_name.append(xml_dict["Name"])
-            channel_name = " - ".join(channel_name)  # type: ignore[assignment]
-            channel_name += f" (C{index})"
-            channel_names.append(channel_name)  # type: ignore[arg-type]
+                parts.append(xml_dict["Name"])
+            channel_names.append(" - ".join(parts) + f" (C{index})")
     return channel_names
 
 
@@ -46,9 +47,13 @@ def tifftag_xy_pixel_sizes(rdr: TiffFile, series_idx: int, level_idx: int) -> tu
     # pages are accessed because they contain the tiff tag
     # subset by series -> level -> first page contains all tags
     current_page = rdr.series[series_idx].levels[level_idx].pages[0]
+    assert isinstance(current_page, TiffPage), "Expected a TIFF page with tags"
 
-    x_res = current_page.tags["XResolution"].value
-    y_res = current_page.tags["XResolution"].value
+    x_tag = current_page.tags["XResolution"]
+    # fall back to XResolution for (non-conforming) files that only store one of the two tags
+    y_tag = current_page.tags.get("YResolution")
+    x_res = x_tag.value
+    y_res = (x_tag if y_tag is None else y_tag).value
 
     res_unit = current_page.tags["ResolutionUnit"].value
 
@@ -76,6 +81,7 @@ def svs_xy_pixel_sizes(rdr: TiffFile, series_idx: int, level_idx: int) -> tuple[
     # pages are accessed because they contain the tiff tag
     # subset by series -> level -> first page contains all tags
     current_page = rdr.series[series_idx].levels[level_idx].pages[0]
+    assert isinstance(current_page, TiffPage), "Expected a TIFF page with tags"
     id_str = current_page.tags["ImageDescription"].value
     svs_info = id_str.split("|")
     mpp_val = None
@@ -88,7 +94,7 @@ def svs_xy_pixel_sizes(rdr: TiffFile, series_idx: int, level_idx: int) -> tuple[
     return 1.0, 1.0
 
 
-def ometiff_xy_pixel_sizes(ome_metadata: OME, series_idx: int):
+def ometiff_xy_pixel_sizes(ome_metadata: OME, series_idx: int) -> tuple[float | None, float | None]:
     """Get resolution data stored in OME metadata."""
     from pint import UnitRegistry
 
@@ -98,14 +104,14 @@ def ometiff_xy_pixel_sizes(ome_metadata: OME, series_idx: int):
 
     if ps_unit.name.lower() != "micrometer":
         ureg = UnitRegistry()
-        cur_size = ps_x * ureg(ps_unit.name.lower())
+        cur_size: ty.Any = ps_x * ureg(ps_unit.name.lower())
         out_um = cur_size.to("micrometer")
         ps_x_out = out_um.magnitude
         return (ps_x_out, ps_x_out)
     return (ps_x, ps_y)
 
 
-def ometiff_ch_names(ome_metadata: OME, series_idx: int):
+def ometiff_ch_names(ome_metadata: OME, series_idx: int) -> list[str]:
     """Get channel names stored in OME metadata."""
     ch_meta = ome_metadata.images[series_idx].pixels.channels
     cnames = []

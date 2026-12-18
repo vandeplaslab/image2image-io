@@ -33,14 +33,14 @@ def tifffile_to_dask(im_fp: str | Path, largest_series: int) -> list[da.Array]:
     with MeasureTimer() as timer:
         if isinstance(imdata, Group):
             # zarr does not guarantee key order, so sort levels numerically (0 = full resolution)
-            imdata = [da.from_zarr(imdata[z]) for z in sorted(imdata.array_keys(), key=int)]
+            arrays = [da.from_zarr(imdata[z]) for z in sorted(imdata.array_keys(), key=int)]  # type: ignore[no-untyped-call]
         else:
-            imdata = [da.from_zarr(imdata)]
+            arrays = [da.from_zarr(imdata)]  # type: ignore[no-untyped-call]
     logger.trace(f"Converted OME-TIFF data to dask in {timer()}")
-    return imdata
+    return arrays
 
 
-def get_largest_pyramid_series_tiff(image_filepath):
+def get_largest_pyramid_series_tiff(image_filepath: str | Path) -> int:
     """Determine the largest series for .scn files by examining metadata.
 
     For other multi-series files, find the one with the most pixels.
@@ -58,7 +58,8 @@ def get_largest_pyramid_series_tiff(image_filepath):
     fp_ext = Path(image_filepath).suffix.lower()
     tf_im = TiffFile(image_filepath)
     if fp_ext == ".scn":
-        scn_meta = xml2dict(tf_im.scn_metadata)
+        assert tf_im.scn_metadata is not None, "Missing SCN metadata"
+        scn_meta: ty.Any = xml2dict(tf_im.scn_metadata)
         image_meta = scn_meta.get("scn").get("collection").get("image")
         largest_series = np.argmax(
             [im.get("scanSettings").get("objectiveSettings").get("objective") for im in image_meta]
@@ -68,10 +69,12 @@ def get_largest_pyramid_series_tiff(image_filepath):
     tf_im.close()
     tf_im.filehandle.close()
     del tf_im
-    return largest_series
+    return int(largest_series)
 
 
-def tifffile_zarr_backend(image_filepath, largest_series, preprocessing, force_rgb=None):
+def tifffile_zarr_backend(
+    image_filepath: str | Path, largest_series: int, preprocessing: ty.Any, force_rgb: bool | None = None
+) -> sitk.Image:
     """
     Read image with tifffile and use zarr to read data into memory.
 
@@ -99,7 +102,9 @@ def tifffile_zarr_backend(image_filepath, largest_series, preprocessing, force_r
     return read_preprocess_array(zarr_im, preprocessing=preprocessing, force_rgb=force_rgb)
 
 
-def tifffile_dask_backend(image_filepath, largest_series, preprocessing, force_rgb=None):
+def tifffile_dask_backend(
+    image_filepath: str | Path, largest_series: int, preprocessing: ty.Any, force_rgb: bool | None = None
+) -> sitk.Image:
     """
     Read image with tifffile and use dask to read data into memory.
 
@@ -123,11 +128,11 @@ def tifffile_dask_backend(image_filepath, largest_series, preprocessing, force_r
 
     """
     zarr_store = _open_tifffile_zarr(image_filepath, largest_series)
-    dask_im = da.squeeze(da.from_zarr(zarr_get_base_pyr_layer(zarr_store)))
+    dask_im = da.squeeze(da.from_zarr(zarr_get_base_pyr_layer(zarr_store)))  # type: ignore[no-untyped-call]
     return read_preprocess_array(dask_im, preprocessing=preprocessing, force_rgb=force_rgb)
 
 
-def zarr_get_base_pyr_layer(zarr_store):
+def zarr_get_base_pyr_layer(zarr_store: ty.Any) -> Array[ty.Any]:
     """
     Find the base pyramid layer of a zarr store.
 
@@ -142,7 +147,7 @@ def zarr_get_base_pyr_layer(zarr_store):
         zarr array of base layer
     """
     if isinstance(zarr_store, Group):
-        zarr_im = zarr_store[str(0)]
+        zarr_im = ty.cast(Array[ty.Any], zarr_store[str(0)])
     elif isinstance(zarr_store, Array):
         zarr_im = zarr_store
     else:
@@ -150,20 +155,19 @@ def zarr_get_base_pyr_layer(zarr_store):
     return zarr_im
 
 
-def read_preprocess_array(array, preprocessing, force_rgb=None):
+def read_preprocess_array(array: ty.Any, preprocessing: ty.Any, force_rgb: bool | None = None) -> sitk.Image:
     """Read np.array, zarr.Array, or dask.array image into memory with preprocessing for registration."""
     is_interleaved = guess_rgb(array.shape)
     is_rgb = force_rgb or is_interleaved
 
     if is_rgb:
         if preprocessing:
-            image_out = np.asarray(grayscale(array, is_interleaved=is_interleaved))
-            image_out = sitk.GetImageFromArray(image_out)
+            image_out = sitk.GetImageFromArray(np.asarray(grayscale(array, is_interleaved=is_interleaved)))
         else:
-            image_out = np.asarray(array)
+            rgb_array = np.asarray(array)
             if not is_interleaved:
-                image_out = np.rollaxis(image_out, 0, 3)
-            image_out = sitk.GetImageFromArray(image_out, isVector=True)
+                rgb_array = np.rollaxis(rgb_array, 0, 3)
+            image_out = sitk.GetImageFromArray(rgb_array, isVector=True)
 
     elif len(array.shape) == 2:
         image_out = sitk.GetImageFromArray(np.asarray(array))
@@ -178,7 +182,9 @@ def read_preprocess_array(array, preprocessing, force_rgb=None):
     return image_out
 
 
-def get_tifffile_info(image_filepath, series_index: int | None = None):
+def get_tifffile_info(
+    image_filepath: str | Path, series_index: int | None = None
+) -> tuple[np.ndarray, np.ndarray, np.dtype, int]:
     """Get tiff file information."""
     if series_index is None:
         series_index = get_largest_pyramid_series_tiff(image_filepath)
@@ -214,7 +220,7 @@ def tf_zarr_read_single_ch(image_filepath, channel_idx, is_rgb, is_rgb_interleav
     zarr_im = _open_tifffile_zarr(image_filepath, largest_series)
     zarr_im = zarr_get_base_pyr_layer(zarr_im)
     try:
-        im = da.squeeze(da.from_zarr(zarr_im))
+        im = da.squeeze(da.from_zarr(zarr_im))  # type: ignore[no-untyped-call]
         if is_rgb and is_rgb_interleaved:
             im = im[:, :, channel_idx].compute()
         elif len(im.shape) > 2:
@@ -223,13 +229,13 @@ def tf_zarr_read_single_ch(image_filepath, channel_idx, is_rgb, is_rgb_interleav
             im = im.compute()
 
     except ValueError:
-        im = zarr_im
+        # zarr arrays have no `compute`: indexing them already returns numpy data
         if is_rgb is True and is_rgb_interleaved:
-            im = im[:, :, channel_idx]
-        elif len(im.shape) > 2:
-            im = im[channel_idx, :, :].compute()
+            im = zarr_im[:, :, channel_idx]
+        elif len(zarr_im.shape) > 2:
+            im = zarr_im[channel_idx, :, :]
         else:
-            im = im.compute()
+            im = zarr_im[:]
     return im
 
 
@@ -241,7 +247,7 @@ def yield_tiles(z, tile_size, is_rgb):
                 yield z[y : y + tile_size, x : x + tile_size, :].compute()
 
 
-def compute_sub_res(zarray, ds_factor, tile_size, is_rgb, im_dtype) -> da.Array:
+def compute_sub_res(zarray: da.Array, ds_factor: int, tile_size: int, is_rgb: bool, im_dtype: ty.Any) -> da.Array:
     """Compute sub-resolution image."""
     if is_rgb:
         resampling_axis = {0: 2**ds_factor, 1: 2**ds_factor, 2: 1}
@@ -252,12 +258,12 @@ def compute_sub_res(zarray, ds_factor, tile_size, is_rgb, im_dtype) -> da.Array:
 
     resampled_zarray_subres = da.coarsen(np.mean, zarray, resampling_axis, trim_excess=True)
     resampled_zarray_subres = resampled_zarray_subres.astype(im_dtype)
-    return resampled_zarray_subres.rechunk(tiling)
+    return ty.cast(da.Array, resampled_zarray_subres.rechunk(tiling))
 
 
 def prepare_ome_xml_str(
     y_size: int, x_size: int, n_ch: int, im_dtype: np.dtype[ty.Any], is_rgb: bool, **ome_metadata: ty.Any
-) -> str:
+) -> bytes:
     """Prepare OME-XML metadata."""
     from tifffile import OmeXml
 
