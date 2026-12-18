@@ -6,6 +6,7 @@ https://github.com/NHPatterson/napari-imsmicrolink/blob/master/src/napari_imsmic
 
 from __future__ import annotations
 
+import typing as ty
 import warnings
 from pathlib import Path
 
@@ -23,7 +24,7 @@ from image2image_io.readers.tiff_utils import (
     svs_xy_pixel_sizes,
     tifftag_xy_pixel_sizes,
 )
-from image2image_io.readers.utilities import get_tifffile_info, tifffile_to_dask
+from image2image_io.readers.utilities import _open_tifffile_zarr, get_tifffile_info, tifffile_zarr_to_dask
 
 logger = logger.bind(src="Tiff")
 
@@ -33,6 +34,9 @@ class TiffImageReader(BaseReader):
 
     fh: TiffFile
     reader = "tifffile"
+    # store behind the pyramid, closed in `close`: it opens its own file handle, which would otherwise stay open (and
+    # keep the file locked on Windows) until garbage collection
+    _tiff_store: ty.Any = None
 
     def __init__(
         self,
@@ -72,7 +76,19 @@ class TiffImageReader(BaseReader):
         Levels keep the file's native tile chunks: merging tiles into larger chunks (or splitting RGB samples
         into separate chunks) makes every crop decode far more tiles than it needs.
         """
-        return tifffile_to_dask(self.path, self.series_index)
+        imdata = _open_tifffile_zarr(self.path, self.series_index)
+        self._tiff_store = imdata.store
+        return tifffile_zarr_to_dask(imdata)
+
+    def close(self) -> None:
+        """Close the file handles, including the one opened by the pyramid's store.
+
+        Pyramid arrays obtained before closing can still be read: the store reopens the file when needed.
+        """
+        if self._tiff_store is not None:
+            self._tiff_store.close()
+            self._tiff_store = None
+        super().close()
 
     def _get_im_res(self) -> float:
         if Path(self.path).suffix.lower() in [".scn", ".ndpi"]:

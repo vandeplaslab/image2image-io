@@ -30,6 +30,11 @@ def tifffile_to_dask(im_fp: str | Path, largest_series: int) -> list[da.Array]:
     with MeasureTimer() as timer:
         imdata = _open_tifffile_zarr(im_fp, largest_series)
     logger.trace(f"Loaded OME-TIFF data in {timer()}")
+    return tifffile_zarr_to_dask(imdata)
+
+
+def tifffile_zarr_to_dask(imdata: Array[ty.Any] | Group) -> list[da.Array]:
+    """Convert a tifffile Zarr array or group (from `_open_tifffile_zarr`) to a list of dask arrays, one per level."""
     with MeasureTimer() as timer:
         if isinstance(imdata, Group):
             # zarr does not guarantee key order, so sort levels numerically (0 = full resolution)
