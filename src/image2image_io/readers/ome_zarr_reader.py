@@ -147,6 +147,7 @@ class OmeZarrImageReader(BaseReader):
             return ty.cast(dict[str, ty.Any], self._multiscale["omero"])
         return ty.cast(dict[str, ty.Any], self._get_ngff_attrs().get("omero", {}))
 
+
     def _get_channel_names(self) -> list[str]:
         """Return channel names from OMERO metadata or deterministic fallbacks."""
         _channel_axis, n_channels = self.get_channel_axis_and_n_channels(self.shape)
