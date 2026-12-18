@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import shutil
 import typing as ty
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ from pathlib import Path
 import cv2
 import dask.array as da
 import numpy as np
+import numpy.typing as npt
 import zarr
 from koyo.decorators import retry
 from koyo.typing import PathLike
@@ -24,6 +26,11 @@ if ty.TYPE_CHECKING:
 
 logger = logger.bind(src="OME-Zarr")
 
+NGFF_VERSION = "0.5"
+# a shard groups up to 4x4 y/x chunks, at most 16 MiB uncompressed (same rule as the volume writer)
+_MAX_SHARD_FACTOR = 4
+_MAX_SHARD_BYTES = 16 * 1024**2
+
 
 def write_ome_zarr(
     path: PathLike,
@@ -35,8 +42,12 @@ def write_ome_zarr(
     overwrite: bool = False,
     write_pyramid: bool = True,
     ome_name: str | None = None,
+    sharding: bool = True,
 ) -> Path:
-    """Write a reader to an OME-Zarr store."""
+    """Write a reader to an OME-Zarr (NGFF 0.5, zarr v3) store.
+
+    With ``sharding`` (default), chunks of each pyramid level are grouped into shard files.
+    """
     output_path = normalize_ome_zarr_path(path)
     if not _prepare_output_path(output_path, overwrite):
         return output_path
@@ -63,8 +74,9 @@ def write_ome_zarr(
         axes=axes,
         coordinate_transformations=coordinate_transformations,
         omero=omero,
+        name=ome_name or output_path.name,
+        sharding=sharding,
     )
-    _set_multiscale_name(root, ome_name or output_path.name)
     logger.trace(f"Wrote OME-Zarr store to {output_path}")
     return output_path
 
@@ -77,6 +89,8 @@ def _write_ome_zarr_pyramid(
     axes: str,
     coordinate_transformations: list[list[dict[str, ty.Any]]],
     omero: dict[str, list[dict[str, str]]],
+    name: str,
+    sharding: bool,
 ) -> None:
     """Write a Dask image pyramid using the Zarr 3 array API."""
     pyramid = [image]
@@ -91,14 +105,9 @@ def _write_ome_zarr_pyramid(
     datasets = []
     for pyramid_index, level in enumerate(pyramid):
         level_chunks = _get_chunks(level.shape, axes, chunks[axes.index("y")])
-        target = root.create_array(
-            name=str(pyramid_index),
-            shape=level.shape,
-            chunks=level_chunks,
-            dtype=level.dtype,
-            fill_value=0,
-        )
-        da.store(level, target)
+        target = _create_level(root, pyramid_index, level.shape, level_chunks, level.dtype, axes, 0, sharding)
+        # blocks aligned to shards, so no shard is written by two tasks
+        da.store(level.rechunk(target.shards or target.chunks), target)
         datasets.append(
             {
                 "path": str(pyramid_index),
@@ -106,14 +115,7 @@ def _write_ome_zarr_pyramid(
             }
         )
 
-    root.attrs["multiscales"] = [
-        {
-            "version": "0.4",
-            "datasets": datasets,
-            "axes": _get_axes_metadata(axes),
-            "omero": omero,
-        }
-    ]
+    _set_ome_metadata(root, name, axes, datasets, omero)
 
 
 def _resize_dask_image(image: da.Array, output_shape: tuple[int, ...]) -> da.Array:
@@ -149,6 +151,7 @@ def write_ome_zarr_from_array(
     ome_name: str | None = None,
     write_pyramid: bool = True,
     overwrite: bool = False,
+    sharding: bool = True,
 ) -> Path:
     """Write a numpy array to an OME-Zarr store."""
     from image2image_io.readers.array_reader import ArrayImageReader
@@ -167,7 +170,136 @@ def write_ome_zarr_from_array(
         overwrite=overwrite,
         write_pyramid=write_pyramid,
         ome_name=ome_name,
+        sharding=sharding,
     )
+
+
+def create_ome_zarr(
+    path: PathLike,
+    shape: tuple[int, ...],
+    dtype: npt.DTypeLike,
+    channel_names: list[str] | None = None,
+    resolution: float = 1.0,
+    tile_size: int = 1024,
+    fill_value: float = 0,
+    sharding: bool = True,
+    attributes: dict[str, ty.Any] | None = None,
+    overwrite: bool = False,
+    ome_name: str | None = None,
+) -> zarr.Array:
+    """Create an OME-Zarr store with an empty full-resolution level, to be filled block by block.
+
+    Parameters
+    ----------
+    path
+        Output store, ``.ome.zarr`` is appended when the name has no zarr suffix.
+    shape
+        ``(c, y, x)`` or ``(y, x)`` shape of the full-resolution level.
+    dtype
+        Pixel data type.
+    channel_names
+        One name per channel, ``C0``, ``C1``, ... by default.
+    resolution
+        Pixel size in micrometers.
+    tile_size
+        Chunk side along y and x.
+    fill_value
+        Value of pixels that are never written; blocks equal to it are not stored.
+    sharding
+        Group chunks into shard files.
+    attributes
+        Extra root attributes stored next to the ``ome`` metadata.
+    overwrite
+        Replace an existing store instead of raising ``FileExistsError``.
+    ome_name
+        Multiscale name, the store name by default.
+
+    Returns
+    -------
+    zarr.Array
+        The full-resolution level. Write each block in one assignment aligned to ``array.shards``
+        (or ``array.chunks`` without sharding), since a partial shard write rewrites the whole shard.
+        Call :func:`build_ome_zarr_pyramid` once all blocks are written.
+    """
+    output_path = normalize_ome_zarr_path(path)
+    if output_path.exists():
+        if not overwrite:
+            msg = f"OME-Zarr store {output_path} already exists."
+            raise FileExistsError(msg)
+        _remove_output_path(output_path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    if len(shape) not in (2, 3):
+        msg = f"Expected a (c, y, x) or (y, x) shape, got {shape}."
+        raise ValueError(msg)
+    axes = "cyx" if len(shape) == 3 else "yx"
+    n_channels = shape[0] if axes == "cyx" else 1
+    channel_names = channel_names or [f"C{index}" for index in range(n_channels)]
+    if len(channel_names) != n_channels:
+        msg = f"Got {len(channel_names)} channel names for {n_channels} channels."
+        raise ValueError(msg)
+
+    root = zarr.open_group(str(output_path), mode="w", zarr_format=3)
+    if attributes:
+        root.attrs.update(attributes)
+    array = _create_level(
+        root, 0, tuple(shape), _get_chunks(tuple(shape), axes, tile_size), np.dtype(dtype), axes, fill_value, sharding
+    )
+    datasets = [{"path": "0", "coordinateTransformations": _get_coordinate_transformations(axes, resolution, 0)[0]}]
+    _set_ome_metadata(root, ome_name or output_path.name, axes, datasets, _get_omero_metadata(channel_names, None))
+    return array
+
+
+def build_ome_zarr_pyramid(path: PathLike, tile_size: int = 1024) -> int:
+    """Add downsampled levels to an OME-Zarr store created by :func:`create_ome_zarr`.
+
+    Each level halves y and x of the previous one (linear interpolation) and is read back from the
+    stored previous level. Existing downsampled levels are replaced. Chunking, sharding and fill value
+    follow the full-resolution level.
+
+    Returns
+    -------
+    int
+        Number of levels in the store, including the full-resolution level.
+    """
+    root = zarr.open_group(str(path), mode="r+")
+    ome = root.attrs["ome"]
+    multiscale = ome["multiscales"][0]
+    axes = "".join(axis["name"] for axis in multiscale["axes"])
+    base = multiscale["datasets"][0]
+    for key in list(root.array_keys()):
+        if key != base["path"]:
+            del root[key]
+    level0 = root[base["path"]]
+    sharding = level0.shards is not None
+    max_layer = _get_max_layer((level0.shape[axes.index("y")], level0.shape[axes.index("x")]), tile_size)
+    scale = next(item["scale"] for item in base["coordinateTransformations"] if item["type"] == "scale")
+
+    datasets = [base]
+    previous = level0
+    for pyramid_index in range(1, max_layer + 1):
+        source = da.from_zarr(previous, chunks=previous.shards or previous.chunks)
+        output_shape = list(source.shape)
+        for axis_name in "yx":
+            output_shape[axes.index(axis_name)] //= 2
+        level = _resize_dask_image(source, tuple(output_shape))
+        previous = _create_level(
+            root,
+            pyramid_index,
+            tuple(output_shape),
+            _get_chunks(tuple(output_shape), axes, tile_size),
+            level0.dtype,
+            axes,
+            level0.fill_value,
+            sharding,
+        )
+        da.store(level.rechunk(previous.shards or previous.chunks), previous)
+        level_scale = [value * 2**pyramid_index if name in "yx" else value for name, value in zip(axes, scale)]
+        datasets.append(
+            {"path": str(pyramid_index), "coordinateTransformations": [{"type": "scale", "scale": level_scale}]}
+        )
+    multiscale["datasets"] = datasets
+    root.attrs["ome"] = ome
+    return len(datasets)
 
 
 class OmeZarrWrapper:
@@ -211,6 +343,7 @@ class OmeZarrWrapper:
         overwrite: bool = False,
         transformer: Transformer | None = None,
         ome_name: str | None = None,
+        sharding: bool = True,
     ) -> ty.Generator[OmeZarrWrapper, None, None]:
         """Initialize an OME-Zarr store and yield a channel appender."""
         from image2image_io.readers._base_reader import DummyReader
@@ -244,7 +377,7 @@ class OmeZarrWrapper:
         self.write_pyramid = max_layer > 0
         self.pyramid_shapes = _get_pyramid_shapes((y_size, x_size), max_layer)
         self.root = zarr.open_group(str(self.tmp_output_path), mode="w", zarr_format=3)
-        self.arrays = self._create_datasets(tile_size)
+        self.arrays = self._create_datasets(tile_size, sharding)
         self._write_metadata(ome_name or self.output_path.name)
 
         try:
@@ -271,21 +404,13 @@ class OmeZarrWrapper:
             raise TypeError(msg)
         self._add_multichannel_channel(channel_index, array)
 
-    def _create_datasets(self, tile_size: int) -> list[zarr.Array]:
+    def _create_datasets(self, tile_size: int, sharding: bool) -> list[zarr.Array]:
         """Create empty zarr datasets for every pyramid level."""
         arrays = []
         for pyramid_index, (y_size, x_size) in enumerate(self.pyramid_shapes):
             shape = (y_size, x_size, self.n_channels) if self.axes == "yxc" else (self.n_channels, y_size, x_size)
             chunks = _get_chunks(shape, self.axes, tile_size)
-            arrays.append(
-                self.root.create_array(
-                    name=str(pyramid_index),
-                    shape=shape,
-                    chunks=chunks,
-                    dtype=self.dtype,
-                    fill_value=0,
-                )
-            )
+            arrays.append(_create_level(self.root, pyramid_index, shape, chunks, self.dtype, self.axes, 0, sharding))
         return arrays
 
     def _write_metadata(self, name: str) -> None:
@@ -294,15 +419,7 @@ class OmeZarrWrapper:
         transformations = _get_coordinate_transformations(self.axes, self.resolution, len(self.pyramid_shapes) - 1)
         for pyramid_index, transformation in enumerate(transformations):
             datasets.append({"path": str(pyramid_index), "coordinateTransformations": transformation})
-        self.root.attrs["multiscales"] = [
-            {
-                "version": "0.4",
-                "datasets": datasets,
-                "name": name,
-                "axes": _get_axes_metadata(self.axes),
-                "omero": _get_omero_metadata(self.channel_names, None),
-            }
-        ]
+        _set_ome_metadata(self.root, name, self.axes, datasets, _get_omero_metadata(self.channel_names, None))
 
     def _add_rgb_channel(self, channel_indices: list[int], array: np.ndarray) -> None:
         """Add an RGB image to the store."""
@@ -498,6 +615,56 @@ def _get_chunks(shape: tuple[int, ...], axes: str, tile_size: int) -> tuple[int,
     return tuple(chunks)
 
 
+def _get_shards(
+    shape: tuple[int, ...], chunks: tuple[int, ...], axes: str, dtype: npt.DTypeLike
+) -> tuple[int, ...] | None:
+    """Return a shard shape grouping y/x chunks, or None when a shard would hold a single chunk."""
+    chunk_bytes = math.prod(chunks) * np.dtype(dtype).itemsize
+    factor = min(_MAX_SHARD_FACTOR, max(1, math.isqrt(_MAX_SHARD_BYTES // chunk_bytes)))
+    shards = tuple(
+        chunk * min(factor, math.ceil(size / chunk)) if axis_name in "yx" else chunk
+        for axis_name, size, chunk in zip(axes, shape, chunks)
+    )
+    return None if shards == tuple(chunks) else shards
+
+
+def _create_level(
+    root: zarr.Group,
+    index: int,
+    shape: tuple[int, ...],
+    chunks: tuple[int, ...],
+    dtype: npt.DTypeLike,
+    axes: str,
+    fill_value: float,
+    sharding: bool,
+) -> zarr.Array:
+    """Create one pyramid level array, optionally sharded, named by its axes."""
+    return root.create_array(
+        name=str(index),
+        shape=shape,
+        chunks=chunks,
+        shards=_get_shards(shape, chunks, axes, dtype) if sharding else None,
+        dtype=dtype,
+        fill_value=fill_value,
+        dimension_names=tuple(axes),
+    )
+
+
+def _set_ome_metadata(
+    root: zarr.Group,
+    name: str,
+    axes: str,
+    datasets: list[dict[str, ty.Any]],
+    omero: dict[str, list[dict[str, str]]],
+) -> None:
+    """Write NGFF 0.5 metadata under the root ``ome`` attribute."""
+    root.attrs["ome"] = {
+        "version": NGFF_VERSION,
+        "multiscales": [{"name": name, "axes": _get_axes_metadata(axes), "datasets": datasets}],
+        "omero": omero,
+    }
+
+
 def _get_coordinate_transformations(axes: str, resolution: float, max_layer: int) -> list[list[dict[str, ty.Any]]]:
     """Return NGFF scale coordinate transformations for each pyramid level."""
     transformations = []
@@ -510,7 +677,12 @@ def _get_coordinate_transformations(axes: str, resolution: float, max_layer: int
 
 def _get_axes_metadata(axes: str) -> list[dict[str, str]]:
     """Return NGFF axes metadata."""
-    return [{"name": axis_name, "type": "channel" if axis_name == "c" else "space"} for axis_name in axes]
+    return [
+        {"name": axis_name, "type": "channel"}
+        if axis_name == "c"
+        else {"name": axis_name, "type": "space", "unit": "micrometer"}
+        for axis_name in axes
+    ]
 
 
 def _get_omero_metadata(channel_names: list[str], channel_colors: list[str] | None) -> dict[str, list[dict[str, str]]]:
@@ -522,12 +694,3 @@ def _get_omero_metadata(channel_names: list[str], channel_colors: list[str] | No
             channel["color"] = channel_colors[index].lstrip("#")
         channels.append(channel)
     return {"channels": channels}
-
-
-def _set_multiscale_name(root: zarr.Group, name: str) -> None:
-    """Set the multiscale display name after writing."""
-    multiscales = root.attrs.get("multiscales", [])
-    if not multiscales:
-        return
-    multiscales[0]["name"] = name
-    root.attrs["multiscales"] = multiscales

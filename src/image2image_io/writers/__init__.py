@@ -19,7 +19,13 @@ from image2image_io.utils.utilities import (
     reshape_fortran,
 )
 from image2image_io.writers.merge_tiff_writer import MergeImages, MergeOmeTiffWriter
-from image2image_io.writers.ome_zarr_writer import OmeZarrWrapper, write_ome_zarr, write_ome_zarr_from_array
+from image2image_io.writers.ome_zarr_writer import (
+    OmeZarrWrapper,
+    build_ome_zarr_pyramid,
+    create_ome_zarr,
+    write_ome_zarr,
+    write_ome_zarr_from_array,
+)
 from image2image_io.writers.tiff_tile_writer import OmeTiffTileWriter, write_ome_tiff_from_tiles
 from image2image_io.writers.tiff_writer import OmeTiffWrapper, OmeTiffWriter, Transformer
 
@@ -38,6 +44,8 @@ __all__ = [
     "OmeTiffWrapper",
     "OmeTiffWriter",
     "OmeZarrWrapper",
+    "build_ome_zarr_pyramid",
+    "create_ome_zarr",
     "czi_to_ome_tiff",
     "czis_to_ome_tiff",
     "image_to_fusion",

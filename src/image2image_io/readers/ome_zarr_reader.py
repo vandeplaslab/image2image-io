@@ -60,9 +60,15 @@ class OmeZarrImageReader(BaseReader):
             return {}
         return self.root.attrs.asdict()
 
+    def _get_ngff_attrs(self) -> dict[str, ty.Any]:
+        """Return NGFF metadata: the ``ome`` attribute (0.5), else the root attributes (0.4 and older)."""
+        attrs = self._get_root_attrs()
+        ome = attrs.get("ome")
+        return ome if isinstance(ome, dict) else attrs
+
     def _get_multiscale_metadata(self) -> dict[str, ty.Any]:
         """Return the primary OME-NGFF multiscale metadata."""
-        multiscales = self._get_root_attrs().get("multiscales", [])
+        multiscales = self._get_ngff_attrs().get("multiscales", [])
         if not multiscales:
             return {}
         if not isinstance(multiscales, list):
@@ -139,7 +145,7 @@ class OmeZarrImageReader(BaseReader):
         """Return OMERO rendering metadata when present."""
         if "omero" in self._multiscale:
             return self._multiscale["omero"]
-        return self._get_root_attrs().get("omero", {})
+        return self._get_ngff_attrs().get("omero", {})
 
     def _get_channel_names(self) -> list[str]:
         """Return channel names from OMERO metadata or deterministic fallbacks."""
