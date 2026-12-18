@@ -306,3 +306,35 @@ def test_crop_polygon_multichannel(tmp_path, dtype):
         if array is None:
             continue
         assert array.shape == (512, 512), "Cropped shape should be (512, 512)"
+
+
+@pytest.mark.parametrize("rgb", [True, False])
+def test_tiff_pyramid_levels_are_ordered_and_keep_native_tiles(tmp_path, rgb):
+    import tifffile
+
+    from image2image_io.readers.utilities import tifffile_to_dask
+
+    rng = np.random.default_rng(0)
+    if rgb:
+        image = rng.integers(0, 255, (1024, 1536, 3), dtype=np.uint8)
+        levels = [image, image[::2, ::2], image[::4, ::4]]
+        kws = {"photometric": "rgb"}
+        tile_chunks = (256, 256, 3)
+    else:
+        image = rng.integers(0, 255, (2, 1024, 1536), dtype=np.uint8)
+        levels = [image, image[:, ::2, ::2], image[:, ::4, ::4]]
+        kws = {"photometric": "minisblack", "metadata": {"axes": "CYX"}}
+        tile_chunks = (1, 256, 256)
+    path = tmp_path / "pyramid.ome.tiff"
+    with tifffile.TiffWriter(path, ome=True) as writer:
+        writer.write(levels[0], subifds=2, tile=(256, 256), compression="zlib", **kws)
+        for level in levels[1:]:
+            writer.write(np.ascontiguousarray(level), subfiletype=1, tile=(256, 256), compression="zlib", **kws)
+
+    # zarr does not guarantee key order, so levels must be sorted explicitly
+    shapes = [array.shape for array in tifffile_to_dask(path, 0)]
+    assert shapes == [level.shape for level in levels]
+
+    reader = get_simple_reader(path)
+    assert [array.chunksize for array in reader.pyramid] == [tile_chunks] * 3
+    np.testing.assert_array_equal(reader.pyramid[0].compute(), image)

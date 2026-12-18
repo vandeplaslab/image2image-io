@@ -18,6 +18,7 @@ from image2image_io.readers._base_reader import BaseReader
 from image2image_io.readers.array_reader import ArrayImageReader
 from image2image_io.readers.coordinate_reader import CoordinateImageReader, LazyCoordinateImageReader
 from image2image_io.readers.czi_reader import CziImageReader, CziSceneImageReader
+from image2image_io.readers.fastslide_reader import FastSlideImageReader, is_fastslide_available
 from image2image_io.readers.h5ad_reader import H5ADReader
 from image2image_io.readers.ome_zarr_reader import OmeZarrImageReader
 from image2image_io.readers.shapes_reader import ShapesReader, is_txt_and_has_columns
@@ -31,6 +32,7 @@ __all__ = [
     "CoordinateImageReader",
     "CziImageReader",
     "CziSceneImageReader",
+    "FastSlideImageReader",
     "H5ADReader",
     "LazyCoordinateImageReader",
     "OmeZarrImageReader",
@@ -57,6 +59,10 @@ TIFF_EXTENSIONS = [
     ".qptiff.intermediate",
 ]
 CZI_EXTENSIONS = [".czi"]
+# formats only readable through the optional fastslide dependency
+FASTSLIDE_EXTENSIONS = [".mrxs", ".vsi", ".bif", ".isyntax", ".i2syntax"]
+# formats read with fastslide instead of tifffile when `CONFIG.use_fastslide` is enabled
+FASTSLIDE_OPT_IN_EXTENSIONS = [".svs", ".ndpi"]
 OME_ZARR_EXTENSIONS = [".ome.zarr", ".zarr"]
 BRUKER_EXTENSIONS = [".tsf", ".tdf", ".d"]
 IMZML_EXTENSIONS = [".imzml", ".ibd"]
@@ -74,6 +80,7 @@ SUPPORTED_IMAGE_FORMATS = [
     *OME_ZARR_EXTENSIONS,
     *CZI_EXTENSIONS,
     *H5AD_EXTENSIONS,
+    *FASTSLIDE_EXTENSIONS,
 ]
 
 
@@ -103,6 +110,7 @@ def sanitize_read_path(path: PathLike, raise_on_error: bool = True) -> Path | No
         TIFF_EXTENSIONS
         + IMAGE_EXTENSIONS
         + CZI_EXTENSIONS
+        + FASTSLIDE_EXTENSIONS
         + OME_ZARR_EXTENSIONS
         + NPY_EXTENSIONS
         + NPZ_EXTENSIONS
@@ -215,7 +223,10 @@ def get_reader(
 
     readers: dict[str, BaseReader]
     suffix = path.suffix.lower()
-    if suffix in TIFF_EXTENSIONS:
+    if suffix in FASTSLIDE_EXTENSIONS or _prefer_fastslide(suffix):
+        CONFIG.trace(f"Reading whole-slide file with fastslide: {path}")
+        path, readers = _read_fastslide(path, scene_index=scene_index)
+    elif suffix in TIFF_EXTENSIONS:
         CONFIG.trace(f"Reading TIFF file: {path}")
         path, readers = _read_tiff(path)
     elif suffix in OME_ZARR_EXTENSIONS:
@@ -367,6 +378,33 @@ def _read_multi_scene_czi(
     CONFIG.trace(f"Found {n} scenes in CZI file: {path}")
     return path, {
         f"S{i}_{path.name}": CziSceneImageReader(path, scene_index=i, key=get_key(path, scene_index=i)) for i in scenes
+    }
+
+
+def _prefer_fastslide(suffix: str) -> bool:
+    """Return whether a file with this suffix should be read with fastslide rather than tifffile."""
+    if not CONFIG.use_fastslide or suffix not in FASTSLIDE_OPT_IN_EXTENSIONS:
+        return False
+    if is_fastslide_available():
+        return True
+    logger.warning("'use_fastslide' is enabled but fastslide is not installed - reading with tifffile instead.")
+    return False
+
+
+def _read_fastslide(path: PathLike, scene_index: int | None = None) -> tuple[Path, dict[str, FastSlideImageReader]]:
+    """Read whole-slide image with fastslide, creating one reader per scene."""
+    path = Path(path)
+    assert path.exists(), f"File does not exist: {path}"
+    n = FastSlideImageReader.get_n_scenes(path)
+    if scene_index is not None and not 0 <= scene_index < n:
+        raise ValueError(f"Scene index {scene_index} not found in the file")
+    if n == 1:
+        return path, {path.name: FastSlideImageReader(path, key=get_key(path))}
+
+    scenes = list(range(n)) if scene_index is None else [scene_index]
+    CONFIG.trace(f"Found {n} scenes in file: {path}")
+    return path, {
+        f"S{i}_{path.name}": FastSlideImageReader(path, scene_index=i, key=get_key(path, scene_index=i)) for i in scenes
     }
 
 
