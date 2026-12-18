@@ -2,6 +2,7 @@
 
 import tracemalloc
 
+import cv2
 import dask.array as da
 import numpy as np
 import pytest
@@ -13,9 +14,30 @@ from image2image_io.writers import OmeTiffTileWriter, write_ome_tiff_from_array,
 from image2image_io.writers.tiff_tile_writer import downsample_2x
 
 
+@pytest.fixture(autouse=True)
+def _without_ipp():
+    """Use OpenCV's own resize kernels, so both writers' pyramids can be compared exactly.
+
+    On x86 builds `cv2.resize(INTER_LINEAR)` at exactly 2x (used by the existing writer) goes through Intel IPP, which
+    rounds differently from cv2's area kernel (used by the tile writer): integers can differ by 1 and floats by 1 ULP.
+    Without IPP (or on arm64, which has no IPP) both use the same kernel. See `test_pyramid_matches_with_ipp`.
+    """
+    use_ipp = cv2.ipp.useIPP()
+    cv2.ipp.setUseIPP(False)
+    yield
+    cv2.ipp.setUseIPP(use_ipp)
+
+
 def _levels(path):
     reader = get_simple_reader(path)
     return reader, [np.asarray(level) for level in reader.pyramid]
+
+
+def _read_levels(path):
+    """Read all levels and close the reader, so the file can be replaced (Windows keeps open files locked)."""
+    reader, levels = _levels(path)
+    reader.close()
+    return levels
 
 
 def _write_reference(tmp_path, array, **kwargs):
@@ -168,10 +190,10 @@ def test_overwrite(tmp_path):
     same = write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", second, resolution=1.0, tile_size=256)
     assert same == path
     assert path.stat().st_mtime_ns == mtime
-    np.testing.assert_array_equal(_levels(path)[1][0], first[0])
+    np.testing.assert_array_equal(_read_levels(path)[0], first[0])
 
     write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", second, resolution=1.0, tile_size=256, overwrite=True)
-    np.testing.assert_array_equal(_levels(path)[1][0], second[0])
+    np.testing.assert_array_equal(_read_levels(path)[0], second[0])
     _assert_no_leftovers(tmp_path)
 
 
@@ -334,3 +356,25 @@ def test_memory_is_bounded_by_tiles(tmp_path):
     np.testing.assert_array_equal(
         np.asarray(reader.pyramid[0][2, 4000:4100, 5900:6000]), source[2, 4000:4100, 5900:6000]
     )
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.float32])
+def test_pyramid_matches_with_ipp(tmp_path, dtype):
+    """With OpenCV's default backend (Intel IPP on x86), the writers agree to within rounding of the 2x2 mean."""
+    cv2.ipp.setUseIPP(True)  # restored by `_without_ipp`; a no-op on builds without IPP
+    rng = np.random.default_rng(11)
+    if dtype == np.uint16:
+        array = rng.integers(0, np.iinfo(dtype).max, (2, 1100, 1300), dtype=dtype)
+    else:
+        array = rng.random((2, 1100, 1300), dtype=dtype)
+    path = write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", array, resolution=1.0, tile_size=512)
+    reference = _write_reference(tmp_path, array, resolution=1.0, tile_size=512)
+    levels = _read_levels(path)
+    ref_levels = _read_levels(reference)
+    assert len(levels) == len(ref_levels) == 2
+    np.testing.assert_array_equal(levels[0], ref_levels[0])
+    if dtype == np.uint16:
+        # half-up vs half-to-even rounding of the 2x2 mean
+        np.testing.assert_allclose(levels[1].astype(np.int32), ref_levels[1].astype(np.int32), rtol=0, atol=1)
+    else:
+        np.testing.assert_allclose(levels[1], ref_levels[1], rtol=1e-6, atol=0)

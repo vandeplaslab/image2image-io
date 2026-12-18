@@ -74,7 +74,7 @@ class OmeZarrImageReader(BaseReader):
         if not isinstance(multiscales, list):
             msg = f"Invalid OME-Zarr multiscales metadata in {self.path}"
             raise TypeError(msg)
-        return multiscales[0]
+        return ty.cast(dict[str, ty.Any], multiscales[0])
 
     def _get_dataset_paths(self) -> list[str]:
         """Return ordered zarr dataset paths for the image pyramid."""
@@ -97,11 +97,11 @@ class OmeZarrImageReader(BaseReader):
     def _open_dask_array(self, dataset_path: str) -> da.Array:
         """Open a zarr dataset as a dask array."""
         if self.array is not None:
-            return da.from_zarr(self.array)
+            return ty.cast(da.Array, da.from_zarr(self.array))  # type: ignore[no-untyped-call]
         if self.root is None:
             msg = f"Could not find OME-Zarr root group in {self.path}"
             raise ValueError(msg)
-        return da.from_zarr(self.root[dataset_path])
+        return ty.cast(da.Array, da.from_zarr(self.root[dataset_path]))  # type: ignore[no-untyped-call]
 
     def _get_axes(self, array: da.Array) -> list[str]:
         """Return axis names for an array."""
@@ -144,8 +144,9 @@ class OmeZarrImageReader(BaseReader):
     def _get_omero_metadata(self) -> dict[str, ty.Any]:
         """Return OMERO rendering metadata when present."""
         if "omero" in self._multiscale:
-            return self._multiscale["omero"]
-        return self._get_ngff_attrs().get("omero", {})
+            return ty.cast(dict[str, ty.Any], self._multiscale["omero"])
+        return ty.cast(dict[str, ty.Any], self._get_ngff_attrs().get("omero", {}))
+
 
     def _get_channel_names(self) -> list[str]:
         """Return channel names from OMERO metadata or deterministic fallbacks."""
@@ -225,4 +226,4 @@ def _squeeze_singleton_non_image_axes(
 def _move_axes(array: da.Array, source_axes: list[str], target_axes: list[str]) -> da.Array:
     """Move dask array axes to the requested order."""
     source_indices = [source_axes.index(axis_name) for axis_name in target_axes]
-    return da.moveaxis(array, source_indices, list(range(len(target_axes))))
+    return ty.cast(da.Array, da.moveaxis(array, source_indices, list(range(len(target_axes)))))

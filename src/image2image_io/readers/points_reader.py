@@ -127,7 +127,7 @@ class PointsReader(BaseReader):
         """Export data as CSV file."""
         raise NotImplementedError("Must implement method")
 
-    @property
+    @property  # type: ignore[misc]
     def shape(self) -> tuple[int, ...]:
         """Return shape of data."""
         return (len(self.x),)

@@ -6,6 +6,7 @@ https://github.com/NHPatterson/napari-imsmicrolink/blob/master/src/napari_imsmic
 
 from __future__ import annotations
 
+import typing as ty
 import warnings
 from pathlib import Path
 
@@ -23,8 +24,7 @@ from image2image_io.readers.tiff_utils import (
     svs_xy_pixel_sizes,
     tifftag_xy_pixel_sizes,
 )
-from image2image_io.readers.utilities import get_tifffile_info, tifffile_to_dask
-from image2image_io.utils.utilities import guess_rgb
+from image2image_io.readers.utilities import _open_tifffile_zarr, get_tifffile_info, tifffile_zarr_to_dask
 
 logger = logger.bind(src="Tiff")
 
@@ -34,6 +34,9 @@ class TiffImageReader(BaseReader):
 
     fh: TiffFile
     reader = "tifffile"
+    # store behind the pyramid, closed in `close`: it opens its own file handle, which would otherwise stay open (and
+    # keep the file locked on Windows) until garbage collection
+    _tiff_store: ty.Any = None
 
     def __init__(
         self,
@@ -68,19 +71,24 @@ class TiffImageReader(BaseReader):
         return n_channels
 
     def get_dask_pyr(self) -> list:
-        """Get instance of Dask pyramid."""
-        d_pyr = tifffile_to_dask(self.path, self.series_index)
-        channel_axis, _ = self.get_channel_axis_and_n_channels(shape=d_pyr[0].shape)
-        if self.is_rgb and guess_rgb(d_pyr[0].shape):
-            d_pyr[0] = d_pyr[0].rechunk((2048, 2048, 1))
-        elif len(d_pyr[0].shape) > 2:
-            if channel_axis == 0:
-                d_pyr[0] = d_pyr[0].rechunk((1, 2048, 2048))
-            else:
-                d_pyr[0] = d_pyr[0].rechunk((2048, 2048, 1))
-        else:
-            d_pyr[0] = d_pyr[0].rechunk((2048, 2048))
-        return d_pyr
+        """Get instance of Dask pyramid.
+
+        Levels keep the file's native tile chunks: merging tiles into larger chunks (or splitting RGB samples
+        into separate chunks) makes every crop decode far more tiles than it needs.
+        """
+        imdata = _open_tifffile_zarr(self.path, self.series_index)
+        self._tiff_store = imdata.store
+        return tifffile_zarr_to_dask(imdata)
+
+    def close(self) -> None:
+        """Close the file handles, including the one opened by the pyramid's store.
+
+        Pyramid arrays obtained before closing can still be read: the store reopens the file when needed.
+        """
+        if self._tiff_store is not None:
+            self._tiff_store.close()
+            self._tiff_store = None
+        super().close()
 
     def _get_im_res(self) -> float:
         if Path(self.path).suffix.lower() in [".scn", ".ndpi"]:

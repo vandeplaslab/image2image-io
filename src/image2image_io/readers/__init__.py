@@ -18,6 +18,7 @@ from image2image_io.readers._base_reader import BaseReader
 from image2image_io.readers.array_reader import ArrayImageReader
 from image2image_io.readers.coordinate_reader import CoordinateImageReader, LazyCoordinateImageReader
 from image2image_io.readers.czi_reader import CziImageReader, CziSceneImageReader
+from image2image_io.readers.fastslide_reader import FastSlideImageReader, is_fastslide_available
 from image2image_io.readers.h5ad_reader import H5ADReader
 from image2image_io.readers.ome_zarr_reader import OmeZarrImageReader
 from image2image_io.readers.shapes_reader import ShapesReader, is_txt_and_has_columns
@@ -25,12 +26,16 @@ from image2image_io.readers.tiff_reader import TiffImageReader
 from image2image_io.utils.utilities import get_yx_coordinates_from_shape, reshape, reshape_batch
 from image2image_io.wrapper import ImageWrapper
 
+if ty.TYPE_CHECKING:
+    from image2image_io.readers.points_reader import PointsReader
+
 __all__ = [
     "ArrayImageReader",
     "BaseReader",
     "CoordinateImageReader",
     "CziImageReader",
     "CziSceneImageReader",
+    "FastSlideImageReader",
     "H5ADReader",
     "LazyCoordinateImageReader",
     "OmeZarrImageReader",
@@ -57,6 +62,10 @@ TIFF_EXTENSIONS = [
     ".qptiff.intermediate",
 ]
 CZI_EXTENSIONS = [".czi"]
+# formats only readable through the optional fastslide dependency
+FASTSLIDE_EXTENSIONS = [".mrxs", ".vsi", ".bif", ".isyntax", ".i2syntax"]
+# formats read with fastslide instead of tifffile when `CONFIG.use_fastslide` is enabled
+FASTSLIDE_OPT_IN_EXTENSIONS = [".svs", ".ndpi"]
 OME_ZARR_EXTENSIONS = [".ome.zarr", ".zarr"]
 BRUKER_EXTENSIONS = [".tsf", ".tdf", ".d"]
 IMZML_EXTENSIONS = [".imzml", ".ibd"]
@@ -74,6 +83,7 @@ SUPPORTED_IMAGE_FORMATS = [
     *OME_ZARR_EXTENSIONS,
     *CZI_EXTENSIONS,
     *H5AD_EXTENSIONS,
+    *FASTSLIDE_EXTENSIONS,
 ]
 
 
@@ -103,6 +113,7 @@ def sanitize_read_path(path: PathLike, raise_on_error: bool = True) -> Path | No
         TIFF_EXTENSIONS
         + IMAGE_EXTENSIONS
         + CZI_EXTENSIONS
+        + FASTSLIDE_EXTENSIONS
         + OME_ZARR_EXTENSIONS
         + NPY_EXTENSIONS
         + NPZ_EXTENSIONS
@@ -138,7 +149,7 @@ def read_data(
 ) -> tuple[ImageWrapper, list[str], dict[Path, Path]]:
     """Read image data."""
     path = Path(path)
-    path = sanitize_read_path(path)  # type: ignore[assignment]
+    path = sanitize_read_path(path)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
 
@@ -186,14 +197,14 @@ def get_key(path: Path, scene_index: int | None = None) -> str:
 def is_supported(path: PathLike, raise_on_error: bool = True) -> bool:
     """Check whether the file is supported."""
     path = Path(path)
-    path = sanitize_read_path(path, raise_on_error)  # type: ignore[assignment]
+    path = sanitize_read_path(path, raise_on_error)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
     return path is not None
 
 
 def get_reader(
-    path: Path,
+    path: PathLike,
     split_czi: bool | None = None,
     split_roi: bool | None = None,
     quick: bool = False,
@@ -201,7 +212,7 @@ def get_reader(
 ) -> tuple[Path, dict[str, BaseReader]]:
     """Get reader for the specified path."""
     path = Path(path)
-    path = sanitize_read_path(path)  # type: ignore[assignment]
+    path = sanitize_read_path(path)
     if not path:
         raise UnsupportedFileFormatError("Could not sanitize path - are you sure this file is supported?")
 
@@ -215,7 +226,10 @@ def get_reader(
 
     readers: dict[str, BaseReader]
     suffix = path.suffix.lower()
-    if suffix in TIFF_EXTENSIONS:
+    if suffix in FASTSLIDE_EXTENSIONS or _prefer_fastslide(suffix):
+        CONFIG.trace(f"Reading whole-slide file with fastslide: {path}")
+        path, readers = _read_fastslide(path, scene_index=scene_index)
+    elif suffix in TIFF_EXTENSIONS:
         CONFIG.trace(f"Reading TIFF file: {path}")
         path, readers = _read_tiff(path)
     elif suffix in OME_ZARR_EXTENSIONS:
@@ -274,7 +288,7 @@ def get_reader(
             path, readers = _read_shapes(path)
         else:
             CONFIG.trace(f"Reading points file: {path}")
-            path, readers = _read_points(path)  # type: ignore
+            path, readers = _read_points(path)
     else:
         raise UnsupportedFileFormatError(f"Unsupported file format: '{suffix}'")
     return path, readers
@@ -320,7 +334,7 @@ def _read_shapes(path: PathLike) -> tuple[Path, dict[str, ShapesReader]]:
     return path, {path.name: ShapesReader(path, key=key)}
 
 
-def _read_points(path: PathLike) -> tuple[Path, dict[str, ShapesReader]]:
+def _read_points(path: PathLike) -> tuple[Path, dict[str, PointsReader]]:
     """Read GeoJSON file."""
     from image2image_io.readers.points_reader import PointsReader
 
@@ -367,6 +381,33 @@ def _read_multi_scene_czi(
     CONFIG.trace(f"Found {n} scenes in CZI file: {path}")
     return path, {
         f"S{i}_{path.name}": CziSceneImageReader(path, scene_index=i, key=get_key(path, scene_index=i)) for i in scenes
+    }
+
+
+def _prefer_fastslide(suffix: str) -> bool:
+    """Return whether a file with this suffix should be read with fastslide rather than tifffile."""
+    if not CONFIG.use_fastslide or suffix not in FASTSLIDE_OPT_IN_EXTENSIONS:
+        return False
+    if is_fastslide_available():
+        return True
+    logger.warning("'use_fastslide' is enabled but fastslide is not installed - reading with tifffile instead.")
+    return False
+
+
+def _read_fastslide(path: PathLike, scene_index: int | None = None) -> tuple[Path, dict[str, FastSlideImageReader]]:
+    """Read whole-slide image with fastslide, creating one reader per scene."""
+    path = Path(path)
+    assert path.exists(), f"File does not exist: {path}"
+    n = FastSlideImageReader.get_n_scenes(path)
+    if scene_index is not None and not 0 <= scene_index < n:
+        raise ValueError(f"Scene index {scene_index} not found in the file")
+    if n == 1:
+        return path, {path.name: FastSlideImageReader(path, key=get_key(path))}
+
+    scenes = list(range(n)) if scene_index is None else [scene_index]
+    CONFIG.trace(f"Found {n} scenes in file: {path}")
+    return path, {
+        f"S{i}_{path.name}": FastSlideImageReader(path, scene_index=i, key=get_key(path, scene_index=i)) for i in scenes
     }
 
 
@@ -417,7 +458,7 @@ def _read_npy_coordinates(path: PathLike) -> tuple[Path, dict[str, CoordinateIma
     return path, {path.name: CoordinateImageReader(path, x, y, array_or_reader=image, key=key)}
 
 
-def _read_npz_coordinates(path: PathLike) -> tuple[Path, dict[str, CoordinateImageReader]]:
+def _read_npz_coordinates(path: PathLike) -> tuple[Path, dict[str, ArrayImageReader]]:
     """Read data from npy file."""
     from image2image_io.readers.array_reader import ArrayImageReader
 
@@ -809,7 +850,7 @@ def _read_scils_reader(path: PathLike) -> tuple[Path, dict[str, CoordinateImageR
     assert path.suffix.lower() in SCILS_EXTENSIONS, "Only .sbd and .slx files are supported"
 
     reader = get_reader(path)
-    path = reader.path  # always refer to the .sbd file
+    path = Path(reader.path)  # always refer to the .sbd file
     x = reader.x_coordinates
     x = x - np.min(x)  # minimized
     y = reader.y_coordinates
@@ -827,7 +868,7 @@ def get_czi_metadata(path: PathLike) -> dict[str, dict[str, ty.Any]]:
     path = Path(path)
     assert path.suffix == ".czi", "Only .czi files are supported"
 
-    metadata = {}
+    metadata: dict[str, dict[str, ty.Any]] = {}
     n = CziSceneFile.get_num_scenes(path)
     if n == 1:
         metadata[get_key(path)] = {"path": path, "scene_index": None}
