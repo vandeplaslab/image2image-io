@@ -412,6 +412,13 @@ def grayscale(rgb_image: np.ndarray | da.Array, is_interleaved: bool = False) ->
     image:np.ndarray
         returns 8-bit greyscale image for 24-bit RGB image
     """
+    if rgb_image.dtype == np.uint8:
+        # each weighted channel only depends on its 8-bit value, so it is looked up instead of computed per pixel
+        values = np.arange(256)
+        channels = [rgb_image[..., i] if is_interleaved else rgb_image[i, ...] for i in range(3)]
+        luts = [(values * weight).astype(np.uint8) for weight in (0.2125, 0.7154, 0.0721)]
+        r, g, b = (_apply_lut(channel, lut) for channel, lut in zip(channels, luts))
+        return r + g + b
     if is_interleaved:
         result = (
             (rgb_image[..., 0] * 0.2125).astype(np.uint8)
@@ -425,6 +432,22 @@ def grayscale(rgb_image: np.ndarray | da.Array, is_interleaved: bool = False) ->
             + (rgb_image[2, ...] * 0.0721).astype(np.uint8)
         )
     return result
+
+
+def _apply_lut(channel: np.ndarray | da.Array, lut: np.ndarray) -> np.ndarray | da.Array:
+    """Map an 8-bit channel through a 256-entry lookup table, keeping dask arrays lazy."""
+    if isinstance(channel, da.Array):
+        return channel.map_blocks(_lookup, lut=lut, dtype=np.uint8)
+    return _lookup(np.asarray(channel), lut)
+
+
+def _lookup(block: np.ndarray, lut: np.ndarray) -> np.ndarray:
+    """Map an 8-bit array through a 256-entry lookup table."""
+    if block.ndim == 2:
+        import cv2
+
+        return cv2.LUT(block, lut)
+    return lut[block]
 
 
 def check_df_columns(

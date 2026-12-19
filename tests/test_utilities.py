@@ -119,3 +119,23 @@ def test_ensure_dask_array_numpy():
     dask_array = ensure_dask_array(array)
     assert isinstance(dask_array, da.Array), "Output should be a Dask array."
     assert dask_array.shape == array.shape, "Shapes should match."
+
+
+@pytest.mark.parametrize("is_interleaved", [True, False])
+@pytest.mark.parametrize("as_dask", [True, False])
+def test_grayscale_uint8_matches_weighted_sum(is_interleaved, as_dask):
+    """The lookup-table path for 8-bit images gives the same result as the per-pixel weighted sum."""
+    from image2image_io.utils.utilities import grayscale
+
+    rng = np.random.default_rng(0)
+    image = rng.integers(0, 256, size=(40, 30, 3), dtype=np.uint8)
+    if not is_interleaved:
+        image = np.moveaxis(image, 2, 0)
+    channels = [image[..., i] if is_interleaved else image[i] for i in range(3)]
+    expected = sum((channel * weight).astype(np.uint8) for channel, weight in zip(channels, (0.2125, 0.7154, 0.0721)))
+
+    data = da.from_array(image, chunks=16) if as_dask else image
+    result = grayscale(data, is_interleaved=is_interleaved)
+    assert isinstance(result, da.Array) == as_dask
+    np.testing.assert_array_equal(np.asarray(result), expected)
+    assert result.dtype == np.uint8
