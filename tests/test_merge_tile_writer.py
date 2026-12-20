@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import cv2
 import numpy as np
 import pytest
 import tifffile
@@ -13,6 +14,19 @@ from image2image_io.readers import ArrayImageReader
 from image2image_io.writers import MergeOmeTiffTileWriter, MergeOmeTiffWriter, OmeTiffTileWriter
 
 SHAPE = (700, 1300)
+
+
+@pytest.fixture(autouse=True)
+def _without_ipp():
+    """Use OpenCV's own resize kernels, so the pyramids of both merge writers can be compared exactly.
+
+    On x86 builds the level 1 resize of `MergeOmeTiffWriter` goes through Intel IPP, which rounds differently from the
+    kernel of the tile writer: integers can differ by 1 and floats by 1 ULP. See `test_tile_writer.py`.
+    """
+    use_ipp = cv2.ipp.useIPP()
+    cv2.ipp.setUseIPP(False)
+    yield
+    cv2.ipp.setUseIPP(use_ipp)
 
 
 def _images(tmp_path) -> dict[str, ArrayImageReader]:
