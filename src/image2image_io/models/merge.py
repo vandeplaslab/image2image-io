@@ -48,8 +48,14 @@ class MergeImages:
                 reader: BaseReader = get_simple_reader(path)
             if channel_colors_:
                 reader._channel_colors = channel_colors_
-            if channel_names_:
+            if channel_names_ and (not reader.channel_names or len(channel_names_) == reader.n_channels):
                 reader._channel_names = channel_names_
+            elif channel_names_:
+                # e.g. an RGB image named ['RGB'] while the reader splits it into R, G and B
+                logger.warning(
+                    f"Ignoring {len(channel_names_)} channel names for {reader.path} which has {reader.n_channels}"
+                    f" channels, using {reader.channel_names}"
+                )
             if channel_ids_:
                 reader._channel_ids = channel_ids_
             reader.resolution = pixel_size

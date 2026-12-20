@@ -51,7 +51,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 import zarr
-from koyo.decorators import retry
 from koyo.timer import MeasureTimer
 from koyo.typing import PathLike
 from loguru import logger
@@ -97,6 +96,7 @@ class OmeTiffTileWriter:
         resolution: float,
         channel_names: list[str] | None = None,
         is_rgb: bool | None = None,
+        crop_mask: np.ndarray | None = None,
     ):
         """Class for writing large array-like images to pyramidal OME-TIFF tile-by-tile.
 
@@ -114,6 +114,9 @@ class OmeTiffTileWriter:
             any 3-D array whose last dimension is 3 or 4 is treated as RGB, which also matches a (C, Y, X) array with
             X in (3, 4). Pass False for such multichannel arrays, True to require RGB (raises ValueError if the
             shape is not (Y, X, 3) or (Y, X, 4)).
+        crop_mask: np.ndarray, optional
+            (Y, X) mask of 0 and 1 that every channel is multiplied by, after the conversion to uint8 (like
+            `OmeTiffWriter`). It is read one block at a time, so it can be a memory-mapped or zarr array.
         """
         shape = tuple(int(s) for s in array.shape)
         if len(shape) not in (2, 3):
@@ -150,6 +153,10 @@ class OmeTiffTileWriter:
             msg = f"Expected {expected} channel names, got {len(channel_names)}."
             raise ValueError(msg)
         self.channel_names = list(channel_names)
+        if crop_mask is not None and tuple(crop_mask.shape) != self.image_shape:
+            msg = f"The crop mask shape {tuple(crop_mask.shape)} does not match the image shape {self.image_shape}."
+            raise ValueError(msg)
+        self.crop_mask = crop_mask
 
     def write(
         self,
@@ -244,6 +251,8 @@ class OmeTiffTileWriter:
                     read_block = self._get_source_reader(channel_index)
                     if convert:
                         read_block = self._get_uint8_reader(read_block, tile)
+                    if self.crop_mask is not None:
+                        read_block = _get_masked_reader(read_block, self.crop_mask)
                     self._write_channel(
                         tif,
                         read_block,
@@ -265,10 +274,7 @@ class OmeTiffTileWriter:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        # rename tmp file to output file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        return Path(output_file_name)
+        return writer._finalize_output(tmp_output_file_name, output_file_name)
 
     def _write_channel(
         self,
@@ -512,6 +518,19 @@ def _rescale_to_uint8(block: np.ndarray, scale: np.ndarray, shift: np.ndarray, d
     rescaled = block.astype(np.float64) * scale + shift
     rescaled = np.clip(rescaled.astype(dtype), 0, 255)
     return rescaled.astype(np.uint8)
+
+
+def _get_masked_reader(read_block: BlockReader, crop_mask: SliceableArray) -> BlockReader:
+    """Wrap reader so that blocks are multiplied by the matching region of the (Y, X) crop mask."""
+
+    def _read(y0: int, y1: int, x0: int, x1: int) -> np.ndarray:
+        block = read_block(y0, y1, x0, x1)
+        mask = np.asarray(crop_mask[y0:y1, x0:x1])
+        if block.ndim == 3:
+            mask = mask[..., None]
+        return (block * mask).astype(block.dtype, copy=False)
+
+    return _read
 
 
 def _get_zarr_reader(array: zarr.Array) -> BlockReader:

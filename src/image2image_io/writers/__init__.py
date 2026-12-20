@@ -18,6 +18,7 @@ from image2image_io.utils.utilities import (
     get_shape_of_image,
     reshape_fortran,
 )
+from image2image_io.writers.merge_tiff_tile_writer import MergeOmeTiffTileWriter
 from image2image_io.writers.merge_tiff_writer import MergeImages, MergeOmeTiffWriter
 from image2image_io.writers.ome_zarr_writer import (
     OmeZarrWrapper,
@@ -39,6 +40,7 @@ ExportProgress = tuple[str, int, int, int, bool]
 
 
 __all__ = [
+    "MergeOmeTiffTileWriter",
     "MergeOmeTiffWriter",
     "OmeTiffTileWriter",
     "OmeTiffWrapper",
@@ -146,7 +148,7 @@ def merge_images(
         channel_names.append(scene_metadata.get("channel_names", reader.channel_names))
         channel_ids.append(scene_metadata.get("channel_ids", reader.channel_ids))
 
-    writer = MergeOmeTiffWriter(
+    writer = MergeOmeTiffTileWriter(
         MergeImages(
             paths,
             pixel_sizes,
@@ -154,7 +156,7 @@ def merge_images(
             channel_ids=channel_ids,
         )
     )
-    writer.merge_write_image_by_plane(
+    writer.write(
         name,
         reader_names,
         output_dir=output_dir,
