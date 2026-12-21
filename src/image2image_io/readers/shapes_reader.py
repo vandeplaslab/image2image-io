@@ -61,7 +61,8 @@ def get_shape_columns(path: PathLike) -> tuple[str, str, str | None]:
         raise ValueError(f"Invalid file extension: {path.suffix}")
     x_key = get_column_name(df, ["vertex_x", "x", "x:x", "x_location", "x_centroid"])
     y_key = get_column_name(df, ["vertex_y", "y", "y:y", "y_location", "y_centroid"])
-    group_by = get_column_name(df, ["cell", "cell_id", "shape", "shape_name"])
+    # plain points do not have a grouping column
+    group_by = next((key for key in ("cell", "cell_id", "shape", "shape_name") if key in df.columns), None)
     return x_key, y_key, group_by
 
 
