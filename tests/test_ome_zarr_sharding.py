@@ -124,6 +124,21 @@ def test_create_ome_zarr_streaming(tmp_path):
     assert scales == [[1.0, 2.0, 2.0], [1.0, 4.0, 4.0], [1.0, 8.0, 8.0]]
 
 
+def test_create_ome_zarr_compressors_and_pyramid_transform(tmp_path):
+    """Test that the compressors apply to every level and the transform to every downsampled block."""
+    path = tmp_path / "blosc.ome.zarr"
+    codec = zarr.codecs.BloscCodec(cname="zstd", clevel=5, shuffle="bitshuffle")
+    level0 = create_ome_zarr(path, shape=(1, 64, 64), dtype=np.float32, tile_size=16, compressors=[codec])
+    level0[:] = np.random.default_rng(0).random((1, 64, 64), dtype=np.float32)
+    assert build_ome_zarr_pyramid(path, tile_size=16, transform=lambda block: np.floor(block * 4) / 4) == 3
+    root = zarr.open_group(path, mode="r")
+    for key in ("0", "1", "2"):
+        assert [type(c).__name__ for c in root[key].compressors] == ["BloscCodec"]
+    for key in ("1", "2"):
+        values = root[key][:]
+        np.testing.assert_array_equal(values, np.floor(values * 4) / 4)
+
+
 def test_create_ome_zarr_shard_size(tmp_path):
     """Test an explicit shard side, clipped to the array, and its validation."""
     level0 = create_ome_zarr(tmp_path / "a.ome.zarr", shape=(2, 100, 40), dtype=np.float32, tile_size=16, shard_size=32)

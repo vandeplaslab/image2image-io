@@ -69,6 +69,13 @@ def test_shapes_reader_to_points_kwargs_uses_polars_frame():
     assert kwargs["face_color"] == "red"
 
 
+def test_get_shape_columns_without_group(tmp_path):
+    """Plain points have no column that groups them into shapes."""
+    path = tmp_path / "points.csv"
+    path.write_text("x,y\n1,2\n")
+    assert get_shape_columns(path) == ("x", "y", None)
+
+
 def test_shapes_helpers_with_space_delimited_txt(tmp_path):
     path = tmp_path / "shapes.txt"
     path.write_text("vertex_x vertex_y cell\n1 4 a\n2 5 a\n3 6 b\n")

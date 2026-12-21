@@ -187,6 +187,7 @@ def create_ome_zarr(
     attributes: dict[str, ty.Any] | None = None,
     overwrite: bool = False,
     ome_name: str | None = None,
+    compressors: ty.Any = "auto",
 ) -> zarr.Array:
     """Create an OME-Zarr store with an empty full-resolution level, to be filled block by block.
 
@@ -218,6 +219,9 @@ def create_ome_zarr(
         Replace an existing store instead of raising ``FileExistsError``.
     ome_name
         Multiscale name, the store name by default.
+    compressors
+        zarr compressors of every level, e.g. ``zarr.codecs.BloscCodec(cname="zstd", shuffle="bitshuffle")``;
+        zarr's default (``"auto"``) otherwise. :func:`build_ome_zarr_pyramid` reuses them.
 
     Returns
     -------
@@ -250,18 +254,34 @@ def create_ome_zarr(
     if attributes:
         root.attrs.update(attributes)
     chunks = _get_chunks(tuple(shape), axes, tile_size)
-    array = _create_level(root, 0, tuple(shape), chunks, np.dtype(dtype), axes, fill_value, sharding, shard_size)
+    array = _create_level(
+        root, 0, tuple(shape), chunks, np.dtype(dtype), axes, fill_value, sharding, shard_size, compressors
+    )
     datasets = [{"path": "0", "coordinateTransformations": _get_coordinate_transformations(axes, resolution, 0)[0]}]
     _set_ome_metadata(root, ome_name or output_path.name, axes, datasets, _get_omero_metadata(channel_names, None))
     return array
 
 
-def build_ome_zarr_pyramid(path: PathLike, tile_size: int = 1024) -> int:
+def build_ome_zarr_pyramid(
+    path: PathLike,
+    tile_size: int = 1024,
+    transform: ty.Callable[[np.ndarray], np.ndarray] | None = None,
+) -> int:
     """Add downsampled levels to an OME-Zarr store created by :func:`create_ome_zarr`.
 
     Each level halves y and x of the previous one (linear interpolation) and is read back from the
-    stored previous level. Existing downsampled levels are replaced. Chunking, sharding and fill value
-    follow the full-resolution level.
+    stored previous level. Existing downsampled levels are replaced. Chunking, sharding, fill value and
+    compressors follow the full-resolution level.
+
+    Parameters
+    ----------
+    path
+        Store created by :func:`create_ome_zarr`.
+    tile_size
+        Chunk side along y and x; levels are added until one fits in a tile.
+    transform
+        Applied to every block of a downsampled level before it is stored (same shape and dtype), e.g.
+        the precision reduction applied to the full-resolution level.
 
     Returns
     -------
@@ -298,8 +318,12 @@ def build_ome_zarr_pyramid(path: PathLike, tile_size: int = 1024) -> int:
             axes,
             level0.fill_value,
             sharding,
+            compressors=level0.compressors,
         )
-        da.store(level.rechunk(previous.shards or previous.chunks), previous)
+        level = level.rechunk(previous.shards or previous.chunks)
+        if transform is not None:
+            level = level.map_blocks(transform, dtype=level.dtype)
+        da.store(level, previous)
         level_scale = [value * 2**pyramid_index if name in "yx" else value for name, value in zip(axes, scale)]
         datasets.append(
             {"path": str(pyramid_index), "coordinateTransformations": [{"type": "scale", "scale": level_scale}]}
@@ -657,6 +681,7 @@ def _create_level(
     fill_value: float,
     sharding: bool,
     shard_size: int | None = None,
+    compressors: ty.Any = "auto",
 ) -> zarr.Array:
     """Create one pyramid level array, optionally sharded, named by its axes."""
     return root.create_array(
@@ -667,6 +692,7 @@ def _create_level(
         dtype=dtype,
         fill_value=fill_value,
         dimension_names=tuple(axes),
+        compressors=compressors,
     )
 
 
