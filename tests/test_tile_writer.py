@@ -1,6 +1,9 @@
 """Tile-streaming OME-TIFF writer tests."""
 
+import shutil
+import tempfile
 import tracemalloc
+from pathlib import Path
 
 import cv2
 import dask.array as da
@@ -303,6 +306,43 @@ def test_failure_removes_temporary_files(tmp_path):
     with pytest.raises(OSError, match="read failed"):
         write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", _FailingArray(), resolution=1.0, tile_size=512)
     assert not list(tmp_path.iterdir())
+
+
+def _redirect_tempdir(tmp_path, monkeypatch):
+    """Point the system temp directory at a fresh folder and return the folder and a separate output folder."""
+    scratch, output = tmp_path / "scratch", tmp_path / "output"
+    scratch.mkdir()
+    output.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    return scratch, output
+
+
+def test_pyramid_scratch_is_in_system_temp_dir(tmp_path, monkeypatch):
+    """Scratch stores go to the system temp directory (not next to the output, e.g. on a share) and are removed."""
+    scratch, output = _redirect_tempdir(tmp_path, monkeypatch)
+    created = []
+    mkdtemp = tempfile.mkdtemp
+
+    def _mkdtemp(*args, **kwargs):
+        created.append(Path(mkdtemp(*args, **kwargs)))
+        return str(created[-1])
+
+    monkeypatch.setattr(tempfile, "mkdtemp", _mkdtemp)
+    array = np.random.default_rng(0).integers(0, 1000, (3, 1300, 1100), dtype=np.uint16)
+    write_ome_tiff_from_tiles(output / "test.ome.tiff", array, resolution=1.0, tile_size=256)
+    assert len(created) == 1
+    assert created[0].parent == scratch
+    assert not list(scratch.iterdir())
+    assert [p.name for p in output.iterdir()] == ["test.ome.tiff"]
+
+
+def test_scratch_cleanup_failure_does_not_fail_export(tmp_path, monkeypatch):
+    scratch, output = _redirect_tempdir(tmp_path, monkeypatch)
+    monkeypatch.setattr(shutil, "rmtree", lambda *args, **kwargs: None)
+    array = np.random.default_rng(0).integers(0, 1000, (1300, 1100), dtype=np.uint16)
+    path = write_ome_tiff_from_tiles(output / "test.ome.tiff", array, resolution=1.0, tile_size=256)
+    assert path.exists()
+    assert len(list(scratch.iterdir())) == 1
 
 
 class _RecordingArray:

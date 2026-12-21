@@ -16,10 +16,10 @@ Pyramid design
 --------------
 With SubIFDs, all sub-resolutions of a channel must be written right after the channel's full-resolution page, so
 level k+1 must be available once level k has been written. Levels are therefore built level-by-level: while level k is
-streamed into the TIFF, each block is reduced 2x2 and written to an uncompressed temporary zarr store (a hidden
-directory next to the output, removed afterwards), which is then streamed as level k+1. The source is read exactly once
-per channel (twice with ``as_uint8``, which needs the channel min/max first). The temporary store holds the reduced
-levels of a single channel only (~1/3 of one plane) and is reused for every channel.
+streamed into the TIFF, each block is reduced 2x2 and written to an uncompressed temporary zarr store (in the system
+temp directory, set with TMP/TEMP/TMPDIR, removed afterwards), which is then streamed as level k+1. The source is read
+exactly once per channel (twice with ``as_uint8``, which needs the channel min/max first). The temporary store holds the
+reduced levels of a single channel only (~1/3 of one plane) and is reused for every channel.
 
 The alternative, computing every sub-resolution tile directly from level 0, re-reads the source once per level and needs
 a 2^k-times larger read per tile, which is not bounded by a tile at deep levels and is expensive when the source is
@@ -44,8 +44,8 @@ from __future__ import annotations
 
 import math
 import shutil
+import tempfile
 import typing as ty
-import uuid
 from pathlib import Path
 
 import cv2
@@ -243,10 +243,9 @@ class OmeTiffTileWriter:
             with TiffWriter(tmp_output_file_name, bigtiff=True) as tif, MeasureTimer() as main_timer:
                 levels: list[zarr.Array] = []
                 if n_levels > 1:
-                    # not tempfile.mkdtemp: on Windows (Python >= 3.11.10) its 0o700 mode sets an owner-only ACL,
-                    # which on network shares can deny us access to the directory we just created
-                    tmp_dir = output_file_name.parent / f".{output_file_name.name}.{uuid.uuid4().hex[:8]}"
-                    tmp_dir.mkdir()
+                    # local temp dir, not next to the output: on network shares the chunk files (rewritten for every
+                    # channel) can fail to be replaced and the directory can end up inaccessible
+                    tmp_dir = Path(tempfile.mkdtemp(prefix=f"{output_file_name.name}."))
                     levels = self._create_level_stores(tmp_dir, level_shapes[1:], tile, out_dtype)
 
                 for channel_index in tqdm(range(self.n_channels), desc="Writing channels..."):
@@ -276,6 +275,8 @@ class OmeTiffTileWriter:
         finally:
             if tmp_dir is not None:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+                if tmp_dir.exists():
+                    logger.warning(f"Could not remove temporary directory '{tmp_dir}'.")
 
         return writer._finalize_output(tmp_output_file_name, output_file_name)
 
