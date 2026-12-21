@@ -44,8 +44,8 @@ from __future__ import annotations
 
 import math
 import shutil
-import tempfile
 import typing as ty
+import uuid
 from pathlib import Path
 
 import cv2
@@ -243,7 +243,10 @@ class OmeTiffTileWriter:
             with TiffWriter(tmp_output_file_name, bigtiff=True) as tif, MeasureTimer() as main_timer:
                 levels: list[zarr.Array] = []
                 if n_levels > 1:
-                    tmp_dir = Path(tempfile.mkdtemp(prefix=f".{output_file_name.name}.", dir=output_file_name.parent))
+                    # not tempfile.mkdtemp: on Windows (Python >= 3.11.10) its 0o700 mode sets an owner-only ACL,
+                    # which on network shares can deny us access to the directory we just created
+                    tmp_dir = output_file_name.parent / f".{output_file_name.name}.{uuid.uuid4().hex[:8]}"
+                    tmp_dir.mkdir()
                     levels = self._create_level_stores(tmp_dir, level_shapes[1:], tile, out_dtype)
 
                 for channel_index in tqdm(range(self.n_channels), desc="Writing channels..."):
