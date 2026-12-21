@@ -21,7 +21,7 @@ def merge(
     """Merge multiple images."""
     from image2image_io.models.merge import MergeImages
     from image2image_io.readers import get_simple_reader
-    from image2image_io.writers.merge_tiff_writer import MergeOmeTiffWriter
+    from image2image_io.writers.merge_tiff_tile_writer import MergeOmeTiffTileWriter
     # from image2image_reg.wrapper import ImageWrapper
 
     paths = [Path(path) for path in paths]
@@ -42,9 +42,9 @@ def merge(
     logger.info(f"Loaded {len(reader_names)} images in {timer()}.")
     output_path = output_dir / f"{name}_merged-registered"
     merge_obj = MergeImages(paths, pixel_sizes, channel_names=channel_names)
-    writer = MergeOmeTiffWriter(merge_obj)
+    writer = MergeOmeTiffTileWriter(merge_obj)
     with MeasureTimer() as timer:
-        writer.merge_write_image_by_plane(
+        writer.write(
             output_path.name,
             reader_names,
             output_dir=output_dir,

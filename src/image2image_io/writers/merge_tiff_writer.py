@@ -8,7 +8,6 @@ from pathlib import Path
 import cv2
 import numpy as np
 import SimpleITK as sitk
-from koyo.decorators import retry
 from koyo.timer import MeasureTimer
 from loguru import logger
 from tifffile import TiffWriter
@@ -17,8 +16,8 @@ from tqdm import tqdm
 from image2image_io.constants import SITK_TO_NP_DTYPE
 from image2image_io.models.merge import MergeImages
 from image2image_io.readers import BaseReader
-from image2image_io.readers.utilities import prepare_ome_xml_str
-from image2image_io.utils.utilities import format_merge_channel_names, get_pyramid_info
+from image2image_io.utils.utilities import format_merge_channel_names
+from image2image_io.writers._mixins import MergeWriterMixin, OmeTiffLayoutMixin
 
 
 class Transformer(ty.Protocol):
@@ -32,41 +31,16 @@ class Transformer(ty.Protocol):
         ...
 
 
-class MergeOmeTiffWriter:
-    """Class for writing multiple images into a single OME-TIFF.
+class MergeOmeTiffWriter(OmeTiffLayoutMixin, MergeWriterMixin):
+    """Class for writing multiple images into a single OME-TIFF, one whole plane at a time.
 
-    Attributes
-    ----------
-    x_size: int
-        Size of the merged image after transformation in x
-    y_size: int
-        Size of the merged image after transformation in y
-    tile_size: int
-        Size of tiles to be written
-    pyr_levels: list of tuples of int:
-        Size of down-sampled images in pyramid
-    n_pyr_levels: int
-        Number of downsamples in pyramid
-    PhysicalSizeY: float
-        physical size of image in micron for OME-TIFF in Y
-    PhysicalSizeX: float
-        physical size of image in micron for OME-TIFF in X
-    subifds: int
-        Number of sub-resolutions for pyramidal OME-TIFF
-    compression: str
-        tifffile string to pass to compression argument, defaults to "deflate" for minisblack
-        and "jpeg" for RGB type images
+    Each channel is read (and transformed) as a whole plane. `MergeOmeTiffTileWriter` streams tiles instead, which
+    needs far less memory, but cannot apply transformers that work on whole planes.
+
+    See `OmeTiffLayoutMixin` for the attributes describing the output.
     """
 
-    x_size: int | None = None
-    y_size: int | None = None
-    tile_size: int = 1024
-    pyr_levels: list[tuple[int, int]]
-    n_pyr_levels: int
-    PhysicalSizeY: int | float
-    PhysicalSizeX: int | float
-    subifds: int | None = None
-    compression: str = "deflate"
+    compression: str | None = "deflate"
 
     def __init__(
         self,
@@ -96,25 +70,6 @@ class MergeOmeTiffWriter:
         if self.crop_mask is not None and self.crop_bbox is not None:
             raise ValueError("Cannot supply both crop_mask and crop_bbox")
 
-    @staticmethod
-    def _check_bbox(
-        crop_bbox: tuple[int, int, int, int] | None, transformer: Transformer | None, reader: BaseReader
-    ) -> tuple[int, int, int, int] | None:
-        """Check bbox."""
-        if crop_bbox is None:
-            return None
-        x, y, width, height = crop_bbox
-        if x < 0:
-            x = 0
-        if y < 0:
-            y = 0
-        image_shape = transformer.output_size if transformer is not None else reader.image_shape
-        if x + width > image_shape[1]:
-            width = image_shape[1] - x
-        if y + height > image_shape[0]:
-            height = image_shape[0] - y
-        return x, y, width, height
-
     def _check_transforms_and_readers(self) -> None:
         """Make sure incoming data is kosher in dimensions."""
         transformations = self.transformers
@@ -122,22 +77,6 @@ class MergeOmeTiffWriter:
             transformations = [None for _ in range(len(self.merge.readers))]
         if len(transformations) != len(self.merge.readers):
             raise ValueError("The number of transforms does not match number of images")
-
-    def _create_channel_names(self, reader_names: list[str]) -> None:
-        """Create channel names for merge data."""
-
-        def _prepare_channel_names(reader_name: str, channel_names_: list[str]) -> list[str]:
-            return [f"{channel_name} - {reader_name}" for channel_name in channel_names_]
-
-        all_channel_names = []
-        for channel_names in self.merge.channel_names:
-            all_channel_names.extend(channel_names)
-
-        # if len(set(all_channel_names)) != self.merge.n_channels:
-        self.merge.channel_names = [
-            _prepare_channel_names(name, channel_names)
-            for name, channel_names in zip(reader_names, self.merge.channel_names)
-        ]
 
     def _check_transforms_sizes_and_resolutions(self) -> None:
         """Check that all transforms as currently loaded output to the same size/resolution."""
@@ -159,32 +98,12 @@ class MergeOmeTiffWriter:
         if not all(out_size):
             raise ValueError("All transforms output sizes and untransformed image sizes must match")
 
-    def _check_channel_ids(self, channel_ids: list[list[int] | None] | None) -> list[list[int]]:
-        """Check channel ids."""
-        if channel_ids is None or not channel_ids:
-            channel_ids = [reader.channel_ids for reader in self.merge.readers]
-        if len(channel_ids) != len(self.merge.readers):
-            raise ValueError(
-                f"The number of channel_ids does not match number of images. Expected {len(self.merge.readers)} but"
-                f" got {len(channel_ids)}"
-            )
-        channel_ids_ret = []
-        for reader_index, channel_ids_ in enumerate(channel_ids):
-            if channel_ids_ is None:
-                channel_ids_ = list(range(self.merge.readers[reader_index].n_channels))
-            if channel_ids_ is not None:
-                if len(channel_ids_) == 0:
-                    raise ValueError("Channel ids cannot be empty")
-                if max(channel_ids_) > self.merge.readers[reader_index].n_channels - 1:
-                    raise ValueError("Channel ids cannot be larger than the number of channels in the image")
-                channel_ids_ret.append(channel_ids_)
-        return channel_ids_ret
-
     def _prepare_image_info(
         self,
         reader: BaseReader,
         image_name: str,
         dtype: np.dtype,
+        channel_names: list[list[str]],
         channel_ids: list[list[int]] | None = None,
         transformer: Transformer | None = None,
         write_pyramid: bool = True,
@@ -192,76 +111,31 @@ class MergeOmeTiffWriter:
         compression: str = "default",
     ) -> None:
         """Prepare OME-XML and other data needed for saving."""
-        if transformer:
-            self.x_size, self.y_size = transformer.output_size[::-1]
-        elif self.crop_mask is not None:
-            self.y_size, self.x_size = self.crop_mask.shape
-        else:
-            self.y_size, self.x_size = reader.image_shape
-
-        self.crop_bbox = self._check_bbox(self.crop_bbox, transformer, reader)
-
-        if self.crop_bbox is not None:
-            _, _, self.x_size, self.y_size = self.crop_bbox
+        # output_size is (x, y), image_shape is (y, x)
+        image_shape = transformer.output_size[::-1] if transformer is not None else reader.image_shape
+        self.crop_bbox = self._clip_bbox(self.crop_bbox, image_shape)
+        self._set_output_size(reader.image_shape, transformer)
 
         self.tile_size = tile_size
         # protect against too large tile size
         while self.y_size / self.tile_size <= 1 or self.x_size / self.tile_size <= 1:
             self.tile_size = self.tile_size // 2
+        self._set_pyramid(reader.n_channels)
+        self._set_physical_size(reader.resolution, transformer)
 
-        if self.tile_size:
-            self.pyr_levels, _ = get_pyramid_info(self.y_size, self.x_size, reader.n_channels, self.tile_size)
-        else:
-            self.pyr_levels = [(self.y_size, self.x_size)]
-        self.n_pyr_levels = len(self.pyr_levels)
-
-        if transformer:
-            self.PhysicalSizeX, self.PhysicalSizeY = transformer.output_spacing
-        else:
-            self.PhysicalSizeX = self.PhysicalSizeY = reader.resolution
-
-        channel_names = format_merge_channel_names(self.merge.channel_names, self.merge.n_channels, channel_ids)
-        logger.trace(f"Exporting: {channel_names} for {channel_ids}")
-        n_channels = len(channel_names)
-        self.omexml = prepare_ome_xml_str(
-            self.y_size,
-            self.x_size,
-            n_channels,
-            dtype,
-            False,
-            PhysicalSizeX=self.PhysicalSizeX,
-            PhysicalSizeY=self.PhysicalSizeY,
-            PhysicalSizeXUnit="µm",
-            PhysicalSizeYUnit="µm",
-            Name=image_name,
-            Channel={"Name": channel_names},
-        )
-
+        channel_names_ = format_merge_channel_names(channel_names, self.merge.n_channels, channel_ids)
+        logger.trace(f"Exporting: {channel_names_} for {channel_ids}")
+        self._set_omexml(image_name, channel_names_, dtype)
         self.subifds = self.n_pyr_levels - 1 if write_pyramid is True else None
+        self._set_compression(compression, is_rgb=False)
 
-        if compression == "default":
-            logger.trace("using default compression")
-            self.compression = "deflate"
-        else:
-            self.compression = compression
-
-    def _get_merge_dtype(self, as_uint8: bool = False) -> tuple[int, np.dtype[ty.Any]]:
-        """Determine the data type for merger - will default to the largest dtype.
-
-        If one image is np.uint8 and another np.uint16, the image at np.uint8 will be cast to np.uint16.
-        """
-        dtype_max_size = [
-            (np.finfo(r.dtype).max if np.issubdtype(r.dtype, np.floating) else np.iinfo(r.dtype).max)
-            for r in self.merge.readers
-        ]
-
-        merge_dtype_np: np.dtype[ty.Any] = self.merge.readers[np.argmax(dtype_max_size)].dtype  # type: ignore[arg-type]
-        merge_dtype_np = np.uint8 if as_uint8 else merge_dtype_np  # type: ignore[assignment]
+    def _get_merge_sitk_dtype(self, dtype: np.dtype) -> int:
+        """Return the SimpleITK pixel type of a numpy data type."""
         merge_dtype_sitk = 0
         for k, v in SITK_TO_NP_DTYPE.items():
-            if k < 12 and v == merge_dtype_np:
+            if k < 12 and v == dtype:
                 merge_dtype_sitk = k
-        return merge_dtype_sitk, merge_dtype_np
+        return merge_dtype_sitk
 
     def merge_write_image_by_plane(
         self,
@@ -305,24 +179,24 @@ class MergeOmeTiffWriter:
          output_file_name: str
              File path to the written OME-TIFF
         """
-        merge_dtype_sitk, merge_dtype_np = self._get_merge_dtype(as_uint8=as_uint8)
+        merge_dtype_np = self._get_merge_dtype(as_uint8=as_uint8)
+        merge_dtype_sitk = self._get_merge_sitk_dtype(merge_dtype_np)
 
         channel_ids_fixed: list[list[int]] = self._check_channel_ids(channel_ids)
         self._check_transforms_and_readers()
-        self._create_channel_names(reader_names)
+        channel_names = self._get_channel_names(reader_names)
         self._check_transforms_sizes_and_resolutions()
         assert isinstance(channel_ids_fixed, list), "channel_ids must be a list of lists"
 
         # make sure user did not provide filename with OME-TIFF
-        name = name.replace(".ome", "").replace(".tiff", "").replace(".tif", "")
-        output_file_name = Path(output_dir) / f"{name}.ome.tiff"
-        tmp_output_file_name = Path(output_dir) / f"{name}.ome.tiff.tmp"
+        name, output_file_name, tmp_output_file_name = self._get_output_paths(name, output_dir)
         logger.info(f"Saving to '{output_file_name}'")
         transformer = self.transformers[0] if self.transformers else None
         self._prepare_image_info(
             self.merge.readers[0],
             name,
             merge_dtype_np,
+            channel_names,
             channel_ids=channel_ids_fixed,
             transformer=transformer,
             write_pyramid=write_pyramid,
@@ -333,7 +207,7 @@ class MergeOmeTiffWriter:
         if as_uint8:
             logger.trace("Writing image data in 0-255 range as uint8")
         logger.info(f"Writing channels: {channel_ids_fixed}")
-        logger.info(f"Writing channel names: {self.merge.channel_names}")
+        logger.info(f"Writing channel names: {channel_names}")
 
         options = {
             "tile": (tile_size, tile_size),
@@ -354,7 +228,7 @@ class MergeOmeTiffWriter:
                 for channel_index in tqdm(
                     channel_ids_, leave=False, desc=f"Exporting images for '{reader_names[reader_index]}'"
                 ):
-                    channel_name = self.merge.channel_names[reader_index][channel_index]
+                    channel_name = channel_names[reader_index][channel_index]
                     if channel_index not in channel_ids_:
                         logger.trace(f"Skipped channel: {channel_name} ({channel_index})")
                         continue
@@ -422,9 +296,7 @@ class MergeOmeTiffWriter:
                                 )
         logger.trace(f"Exported OME-TIFF in {main_timer()}")
         # rename temporary file to final file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        return Path(output_file_name)
+        return self._finalize_output(tmp_output_file_name, output_file_name)
 
     def write(
         self,

@@ -1,7 +1,10 @@
 """Writer tests."""
 
+from __future__ import annotations
+
 import numpy as np
 import pytest
+import tifffile
 
 from image2image_io.models import MergeImages
 from image2image_io.readers import ArrayImageReader, TiffImageReader
@@ -233,3 +236,77 @@ def test_write_merge_as_uint8_channel_ids_list_of_none(tmp_path):
     tiff = TiffImageReader(path)
     assert tiff.dtype == np.uint8, "Tiff should be uint8"
     assert tiff.n_channels == 6, "Tiff should have 6 channels"
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.int16, np.int32, np.float32, np.float64])
+@pytest.mark.parametrize("constant", [False, True])
+def test_rescale_image_to_uint8_matches_simpleitk(dtype, constant):
+    import SimpleITK as sitk
+
+    from image2image_io.writers.tiff_writer import _rescale_image_to_uint8
+
+    rng = np.random.default_rng(0)
+    if constant:
+        image = np.full((37, 29), 7, dtype=dtype)
+    elif np.issubdtype(dtype, np.integer):
+        info = np.iinfo(dtype)
+        image = rng.integers(max(info.min, -5000), min(info.max, 60000), size=(37, 29)).astype(dtype)
+    else:
+        image = (rng.normal(size=(37, 29)) * 100).astype(dtype)
+    expected = sitk.GetArrayFromImage(
+        sitk.Cast(sitk.RescaleIntensity(sitk.GetImageFromArray(image), 0, 255), sitk.sitkUInt8)
+    )
+    # a small row block checks that the blocks are stitched in place
+    np.testing.assert_array_equal(_rescale_image_to_uint8(image, n_rows=5), expected)
+
+
+def test_materialize_dask():
+    import dask.array as da
+
+    from image2image_io.writers.tiff_writer import _materialize
+
+    array = np.arange(40 * 30, dtype=np.uint16).reshape(40, 30)
+    result = _materialize(da.from_array(array, chunks=(7, 11)))
+    assert isinstance(result, np.ndarray)
+    np.testing.assert_array_equal(result, array)
+    assert _materialize(array) is array
+
+
+class _IdentityTransformer:
+    """Transformer that keeps the image as is, with an output size given as (x, y) like `TransformSequence`."""
+
+    def __init__(self, image_shape: tuple[int, int]):
+        self.output_size = image_shape[::-1]
+        self.output_spacing = (1.0, 1.0)
+
+    def __call__(self, image):
+        return image
+
+
+@pytest.mark.parametrize("transformed", [False, True])
+def test_write_merge_keeps_x_and_y(tmp_path, transformed):
+    array = np.random.default_rng(0).integers(0, 255, (2, 1100, 2300), dtype=np.uint8)
+    reader = ArrayImageReader(tmp_path, array)
+    transformers = [_IdentityTransformer(reader.image_shape)] * 2 if transformed else None
+
+    merge = MergeImages([reader, reader], [1, 1])
+    path = MergeOmeTiffWriter(merge, transformers=transformers).write("test", ["a", "b"], tmp_path, tile_size=256)
+
+    with tifffile.TiffFile(path) as tif:
+        assert 'SizeX="2300" SizeY="1100"' in tif.ome_metadata
+        assert tif.series[0].shape == (4, 1100, 2300)
+        assert [level.shape[-2:] for level in tif.series[0].levels] == [(1100, 2300), (550, 1150), (275, 575)]
+        np.testing.assert_array_equal(tif.series[0].asarray()[2:], array)
+
+
+def test_merge_ignores_channel_names_that_do_not_match(tmp_path):
+    array = np.random.default_rng(0).integers(0, 255, (512, 512, 3), dtype=np.uint8)
+    rgb = ArrayImageReader(tmp_path, array)
+    gray = ArrayImageReader(tmp_path, array[..., 0][None])
+    assert rgb.n_channels == 3
+
+    merge = MergeImages([gray, rgb], [1, 1], channel_names=[["gray"], ["RGB"]])
+    assert merge.channel_names == [["gray"], rgb.channel_names]
+
+    path = MergeOmeTiffWriter(merge).write("test", ["a", "b"], tmp_path, tile_size=256)
+    assert TiffImageReader(path).n_channels == 4

@@ -9,17 +9,50 @@ from pathlib import Path
 import cv2
 import numpy as np
 import SimpleITK as sitk
-from koyo.decorators import retry
 from koyo.timer import MeasureTimer
 from loguru import logger
 from tifffile import TiffWriter
 from tqdm import tqdm
 
-from image2image_io.readers.utilities import prepare_ome_xml_str
-from image2image_io.utils.utilities import get_pyramid_info
+from image2image_io.writers._mixins import OmeTiffLayoutMixin
 
 if ty.TYPE_CHECKING:
     from image2image_io.readers._base_reader import BaseReader
+
+
+def _materialize(image: ty.Any) -> ty.Any:
+    """Return a dask array as numpy array, other arrays as they are.
+
+    `dask.array.Array.compute` concatenates the computed chunks into a new array, holding the image twice; storing the
+    chunks into a pre-allocated array holds it once.
+    """
+    if not hasattr(image, "compute"):
+        return image
+    if not hasattr(image, "chunks"):
+        return image.compute()
+    import dask.array as da
+
+    output = np.empty(image.shape, dtype=image.dtype)
+    da.store(image, output, lock=False)
+    return output
+
+
+def _rescale_image_to_uint8(image: np.ndarray, n_rows: int = 1024) -> np.ndarray:
+    """Rescale image to 0-255 and cast to uint8, giving the same values as `sitk.RescaleIntensity` + `sitk.Cast`.
+
+    The image is converted a few rows at a time (with the min/max of the whole image), so only small blocks are copied
+    into SimpleITK. SimpleITK is used rather than numpy as its arithmetic (e.g. fused multiply-add) can round
+    differently.
+    """
+    min_value, max_value = float(image.min()), float(image.max())
+    output = np.zeros(image.shape, dtype=np.uint8)
+    if min_value == max_value:  # a constant image is rescaled to 0
+        return output
+    for y0 in range(0, image.shape[0], n_rows):
+        block = sitk.GetImageFromArray(image[y0 : y0 + n_rows])
+        block = sitk.IntensityWindowing(block, min_value, max_value, 0, 255)
+        output[y0 : y0 + n_rows] = sitk.GetArrayFromImage(sitk.Cast(block, sitk.sitkUInt8))
+    return output
 
 
 class Transformer(ty.Protocol):
@@ -33,41 +66,11 @@ class Transformer(ty.Protocol):
         ...
 
 
-class OmeTiffWriter:
+class OmeTiffWriter(OmeTiffLayoutMixin):
     """OME-TIFF writer class.
 
-    Attributes
-    ----------
-    x_size: int
-        Size of the output image after transformation in x
-    y_size: int
-        Size of the output image after transformation in y
-    tile_size: int
-        Size of tiles to be written
-    pyr_levels: list of tuples of int:
-        Size of down-sampled images in pyramid
-    n_pyr_levels: int
-        Number of downsamples in pyramid
-    PhysicalSizeY: float
-        physical size of image in micron for OME-TIFF in Y
-    PhysicalSizeX: float
-        physical size of image in micron for OME-TIFF in X
-    subifds: int
-        Number of sub-resolutions for pyramidal OME-TIFF
-    compression: str
-        tifffile string to pass to compression argument, defaults to "deflate" for minisblack
-        and "jpeg" for RGB type images
+    See `OmeTiffLayoutMixin` for the attributes describing the output.
     """
-
-    x_size: int | None = None
-    y_size: int | None = None
-    tile_size: int = 1024
-    pyr_levels: list[tuple[int, int]]
-    n_pyr_levels: int
-    PhysicalSizeY: int | float
-    PhysicalSizeX: int | float
-    subifds: int | None = None
-    compression: str | None = "default"
 
     def __init__(
         self,
@@ -99,20 +102,10 @@ class OmeTiffWriter:
         self._write_metadata: dict = {}
 
     def _check_bbox(self, crop_bbox: tuple[int, int, int, int] | None) -> tuple[int, int, int, int] | None:
-        """Check bbox."""
-        if crop_bbox is None:
-            return None
-        x, y, width, height = crop_bbox
-        if x < 0:
-            x = 0
-        if y < 0:
-            y = 0
+        """Clip the crop box to the output image."""
+        # output_size is (x, y), image_shape is (y, x)
         image_shape = self.transformer.output_size[::-1] if self.transformer is not None else self.reader.image_shape
-        if x + width > image_shape[1]:
-            width = image_shape[1] - x
-        if y + height > image_shape[0]:
-            height = image_shape[0] - y
-        return x, y, width, height
+        return self._clip_bbox(crop_bbox, image_shape)
 
     def _prepare_image_info(
         self,
@@ -139,17 +132,10 @@ class OmeTiffWriter:
         if is_rgb is None:
             is_rgb = self.reader.is_rgb
 
-        if self.transformer:
-            self.x_size, self.y_size = self.transformer.output_size
-        elif self.crop_mask is not None:
-            self.y_size, self.x_size = self.crop_mask.shape
-        elif image_shape is not None and len(image_shape) == 2:
-            self.y_size, self.x_size = image_shape
-        else:
-            self.y_size, self.x_size = self.reader.image_shape
-
-        if self.crop_bbox is not None:
-            _, _, self.x_size, self.y_size = self.crop_bbox
+        self._set_output_size(
+            image_shape if image_shape is not None and len(image_shape) == 2 else self.reader.image_shape,
+            self.transformer,
+        )
         if not write_pyramid:
             tile_size = 0
 
@@ -164,17 +150,9 @@ class OmeTiffWriter:
         self.tile_size = tile_size
         write_pyramid = self.tile_size > 0
 
-        if self.tile_size:
-            self.pyr_levels, _ = get_pyramid_info(self.y_size, self.x_size, n_channels, self.tile_size)
-        else:
-            self.pyr_levels = [(self.y_size, self.x_size)]
-        self.n_pyr_levels = len(self.pyr_levels)
+        self._set_pyramid(n_channels)
         write_pyramid = write_pyramid and self.n_pyr_levels > 1
-
-        if self.transformer:
-            self.PhysicalSizeX, self.PhysicalSizeY = self.transformer.output_spacing
-        else:
-            self.PhysicalSizeX = self.PhysicalSizeY = resolution
+        self._set_physical_size(resolution, self.transformer)
 
         is_merging = False
         if channel_ids:
@@ -196,26 +174,9 @@ class OmeTiffWriter:
         if len(channel_names) != len(channel_ids):  # type: ignore[arg-type]
             raise ValueError("The number of channel ids and channel names does not match.")
 
-        self.omexml = prepare_ome_xml_str(
-            self.y_size,
-            self.x_size,
-            len(channel_names),
-            dtype,
-            is_rgb,
-            PhysicalSizeX=self.PhysicalSizeX,
-            PhysicalSizeY=self.PhysicalSizeY,
-            PhysicalSizeXUnit="µm",
-            PhysicalSizeYUnit="µm",
-            Name=image_name,
-            Channel=None if is_rgb else {"Name": channel_names},
-        )
-
+        self._set_omexml(image_name, channel_names, dtype, is_rgb)
         self.subifds = self.n_pyr_levels - 1 if write_pyramid is True else None
-
-        if compression == "default":
-            self.compression = "jpeg" if is_rgb else "deflate"
-        else:
-            self.compression = compression
+        self._set_compression(compression, is_rgb)
         logger.info(f"Saving using {self.compression} compression. Datatype: {dtype} (as_uint8={as_uint8})")
 
     def _prepare_tiff(
@@ -237,9 +198,7 @@ class OmeTiffWriter:
         ome_name: str | None = None,
     ) -> tuple[Path | None, Path, dict[str, ty.Any] | None, list[int] | None, list[str] | None, bool | None, bool]:
         """Prepare all the necessary information to write a TIFF file."""
-        name = name.replace(".ome", "").replace(".tiff", "").replace(".tif", "")
-        output_file_name = Path(output_dir) / f"{name}.ome.tiff"
-        tmp_output_file_name = output_file_name.parent / f"{name}.ome.tiff.tmp"
+        name, output_file_name, tmp_output_file_name = self._get_output_paths(name, output_dir)
         logger.info(f"Saving to '{output_file_name}'")
         logger.info(f"Using reader: {self.reader}")
         logger.info(f"Using transformer: {self.transformer}")
@@ -385,9 +344,7 @@ class OmeTiffWriter:
             yield self
         self._write_metadata = None
         # rename tmp file to the output file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        return Path(output_file_name)
+        return self._finalize_output(tmp_output_file_name, output_file_name)
 
     def append_channel(self, channel_index: int, channel_name: str, image: np.ndarray) -> None:
         """Append channel."""
@@ -477,10 +434,15 @@ class OmeTiffWriter:
     def _process_image(
         self, image: sitk.Image | np.ndarray, resolution: float, as_uint8: bool | None = None
     ) -> np.ndarray:
+        # convert dask array to numpy
+        image = _materialize(image)
+        # without a transformer, the rescale to uint8 is done in numpy, avoiding the SimpleITK copies of the image
+        if as_uint8 and not self.transformer:
+            image = np.asarray(image)
+            if image.dtype != np.uint8:
+                image = _rescale_image_to_uint8(image)
         # check whether we actually need to do any pre-processing
-        if self.transformer or as_uint8:
-            if hasattr(image, "compute"):  # convert dask array to numpy
-                image = image.compute()
+        elif self.transformer:
             image = sitk.GetImageFromArray(image)  # type: ignore[arg-type]
             image.SetSpacing((resolution, resolution))  # type: ignore[no-untyped-call]
 
@@ -594,9 +556,7 @@ class OmeTiffWriter:
                 del rgb_image
         logger.trace(f"Exported OME-TIFF in {main_timer()}")
         # rename tmp file to output file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        return Path(output_file_name)
+        return self._finalize_output(tmp_output_file_name, output_file_name)
 
     def _write_image_multichannel(
         self,
@@ -659,9 +619,7 @@ class OmeTiffWriter:
                     del image
         logger.trace(f"Exported OME-TIFF in {main_timer()}")
         # rename tmp file to output file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        return Path(output_file_name)
+        return self._finalize_output(tmp_output_file_name, output_file_name)
 
     def write_image_by_plane(
         self,
@@ -828,9 +786,7 @@ class OmeTiffWrapper:
 
         logger.trace(f"Exported OME-TIFF in {timer()}")
         # rename tmp file to output file
-        retry(lambda: tmp_output_file_name.rename(output_file_name), PermissionError)()  # type: ignore[arg-type]
-        logger.trace(f"Renamed tmp file to output file ({output_file_name})")
-        self.path = output_file_name
+        self.path = self.writer._finalize_output(tmp_output_file_name, output_file_name)
 
     def add_channel(self, channel_index: int | list[int], channel_name: str | list[str], array: np.ndarray) -> None:
         """Add channel."""
