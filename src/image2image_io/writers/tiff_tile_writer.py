@@ -28,8 +28,9 @@ computed lazily (e.g. a dask graph).
 Down-sampling is a 2x2 mean anchored at the image origin (an odd last row/column is dropped, which gives the same
 ``size // 2`` level shapes as the existing writer), computed with ``cv2.resize(..., INTER_AREA)``. Level 1 is
 therefore identical to the existing writer when both dimensions are even: its ``cv2.resize(..., INTER_LINEAR)``
-switches to the same area kernel when the scale is exactly 2. The exception is OpenCV with Intel IPP (x86 builds),
-where that call goes through IPP, which rounds differently: integers can then differ by 1 and floats by 1 ULP.
+switches to the same area kernel when the scale is exactly 2. The exceptions are OpenCV with Intel IPP (x86 builds),
+where that call goes through IPP, which rounds differently: integers can then differ by 1 and floats by 1 ULP, and uint8
+RGB on arm64, where OpenCV 5 rounds up after each axis: the existing writer's values can then be 1 too high.
 Level k >= 2 differs: the existing writer resizes level 0
 directly with bilinear interpolation (which averages only the central 2x2 pixels of each 2^k x 2^k block, and drifts
 slightly when a dimension is not a multiple of 2^k), while this writer averages the whole block. Both agree on smooth

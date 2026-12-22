@@ -23,7 +23,8 @@ def _without_ipp():
 
     On x86 builds `cv2.resize(INTER_LINEAR)` at exactly 2x (used by the existing writer) goes through Intel IPP, which
     rounds differently from cv2's area kernel (used by the tile writer): integers can differ by 1 and floats by 1 ULP.
-    Without IPP (or on arm64, which has no IPP) both use the same kernel. See `test_pyramid_matches_with_ipp`.
+    Without IPP (or on arm64, which has no IPP) both use the same kernel. See `test_pyramid_matches_with_ipp`. The
+    exception is uint8 RGB on arm64, see `test_write_rgb`.
     """
     use_ipp = cv2.ipp.useIPP()
     cv2.ipp.setUseIPP(False)
@@ -211,6 +212,16 @@ def test_image_smaller_than_tile(tmp_path):
     assert reader.channel_names == ["C0", "C1", "C2"]
 
 
+@pytest.mark.parametrize("shape", [(2, 256, 256), (2, 256, 900), (2, 900, 256), (300, 256, 3)])
+def test_side_equal_to_smallest_tile(tmp_path, shape):
+    array = np.random.default_rng(8).integers(0, 255, shape, dtype=np.uint8)
+    path = write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", array, resolution=1.0, compression="deflate")
+    _, levels = _levels(path)
+    assert len(levels) == 1
+    np.testing.assert_array_equal(levels[0], array)
+    _assert_no_leftovers(tmp_path)
+
+
 def test_write_single_channel(tmp_path):
     array = np.random.default_rng(9).random((1300, 2100), dtype=np.float32)
     path = write_ome_tiff_from_tiles(tmp_path / "test.ome.tiff", array, resolution=1.0, tile_size=512)
@@ -233,8 +244,13 @@ def test_write_rgb(tmp_path):
     _, ref_levels = _levels(reference)
     assert reader.is_rgb
     assert len(levels) == len(ref_levels) == 2
-    for level, ref_level in zip(levels, ref_levels):
-        np.testing.assert_array_equal(level, ref_level)
+    np.testing.assert_array_equal(levels[0], array)
+    np.testing.assert_array_equal(ref_levels[0], array)
+    # 2x2 mean, rounded half up
+    total = array.reshape(650, 2, 1050, 2, 3).sum(axis=(1, 3), dtype=np.int32)
+    np.testing.assert_array_equal(levels[1], (total + 2) // 4)
+    # on arm64, the kernel used by the existing writer rounds up after each axis, so it can differ by 1
+    np.testing.assert_allclose(levels[1].astype(np.int32), ref_levels[1].astype(np.int32), rtol=0, atol=1)
 
     # default compression for RGB is jpeg, as in the existing writer
     path = write_ome_tiff_from_tiles(tmp_path / "jpeg.ome.tiff", array, resolution=1.0, tile_size=512)
