@@ -20,7 +20,7 @@ from zarr.abc.store import (
     SuffixByteRequest,
 )
 from zarr.core.buffer import Buffer, BufferPrototype
-from zarr.storage import LocalStore
+from zarr.storage import LocalStore, WrapperStore
 
 
 def atexit_rmtree(path: os.PathLike[str] | str) -> None:  # pragma: no cover
@@ -58,6 +58,37 @@ class TempStore(LocalStore):
         atexit_rmtree(self._path)
 
 
+def _byte_range_to_slice(byte_range: ByteRequest | None) -> slice:
+    """Convert a Zarr byte request to the equivalent slice."""
+    if isinstance(byte_range, RangeByteRequest):
+        return slice(byte_range.start, byte_range.end)
+    if isinstance(byte_range, OffsetByteRequest):
+        return slice(byte_range.offset, None)
+    if isinstance(byte_range, SuffixByteRequest):
+        return slice(-byte_range.suffix, None) if byte_range.suffix else slice(0, 0)
+    return slice(None)
+
+
+class WholeValueStore(WrapperStore[Store]):
+    """Add byte-range reads to a store that can only return whole values.
+
+    Zarr 3.5 and later request only part of an uncompressed chunk. Tifffile exposes decoded tiles as uncompressed
+    chunks, but its store raises `NotImplementedError` for such requests. The whole value is read, then sliced.
+    """
+
+    async def get(
+        self,
+        key: str,
+        prototype: BufferPrototype,
+        byte_range: ByteRequest | None = None,
+    ) -> Buffer | None:
+        """Return a value, or the requested part of it, from the wrapped store."""
+        value = await self._store.get(key, prototype)
+        if value is None or byte_range is None:
+            return value
+        return value[_byte_range_to_slice(byte_range)]
+
+
 class LegacyMappingStore(Store):
     """Expose a read-only Zarr 2 mapping through the Zarr 3 store API."""
 
@@ -88,13 +119,7 @@ class LegacyMappingStore(Store):
         else:
             data = memoryview(value).tobytes()
 
-        if isinstance(byte_range, RangeByteRequest):
-            data = data[byte_range.start : byte_range.end]
-        elif isinstance(byte_range, OffsetByteRequest):
-            data = data[byte_range.offset :]
-        elif isinstance(byte_range, SuffixByteRequest):
-            data = data[-byte_range.suffix :] if byte_range.suffix else b""
-        return prototype.buffer.from_bytes(data)
+        return prototype.buffer.from_bytes(data[_byte_range_to_slice(byte_range)])
 
     async def get_partial_values(
         self,
@@ -168,6 +193,7 @@ __all__ = [
     "Group",
     "LegacyMappingStore",
     "TempStore",
+    "WholeValueStore",
     "atexit_rmglob",
     "atexit_rmtree",
     "ensure_zarr_store",
