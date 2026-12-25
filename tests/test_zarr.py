@@ -1,11 +1,16 @@
 """Test Zarr 3 helpers."""
 
+import asyncio
 import json
 
 import numpy as np
+import pytest
+import tifffile
 import zarr
+from zarr.abc.store import OffsetByteRequest, RangeByteRequest, SuffixByteRequest
+from zarr.core.buffer import default_buffer_prototype
 
-from image2image_io._zarr import LegacyMappingStore, TempStore, atexit_rmglob, ensure_zarr_store
+from image2image_io._zarr import LegacyMappingStore, TempStore, WholeValueStore, atexit_rmglob, ensure_zarr_store
 
 
 class ClosableMapping(dict):
@@ -48,6 +53,31 @@ def test_legacy_mapping_store() -> None:
 
     store.close()
     assert mapping.closed
+
+
+@pytest.mark.parametrize(
+    ("byte_range", "expected"),
+    [
+        (None, slice(None)),
+        (RangeByteRequest(16, 48), slice(16, 48)),
+        (OffsetByteRequest(200), slice(200, None)),
+        (SuffixByteRequest(16), slice(240, None)),
+        (SuffixByteRequest(0), slice(0, 0)),
+    ],
+)
+def test_whole_value_store_byte_range(tmp_path, byte_range, expected) -> None:
+    """Test byte-range reads of a tifffile store, which only returns whole tiles."""
+    values = np.random.default_rng(0).integers(0, 255, (32, 32), dtype=np.uint8)
+    path = tmp_path / "test.tiff"
+    tifffile.imwrite(path, values, tile=(16, 16), compression="deflate")
+    store = WholeValueStore(tifffile.imread(path, aszarr=True))
+    key = "c/0/1" if asyncio.run(store.exists("zarr.json")) else "0.1"
+
+    data = asyncio.run(store.get(key, default_buffer_prototype(), byte_range))
+
+    assert data is not None
+    assert data.to_bytes() == values[:16, 16:].tobytes()[expected]
+    store.close()
 
 
 def test_temp_store_lifetime() -> None:

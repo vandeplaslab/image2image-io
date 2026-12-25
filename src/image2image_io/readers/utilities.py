@@ -13,7 +13,7 @@ from koyo.timer import MeasureTimer
 from loguru import logger
 from tifffile import TiffFile, imread, xml2dict
 
-from image2image_io._zarr import Array, Group, ensure_zarr_store
+from image2image_io._zarr import Array, Group, WholeValueStore, ensure_zarr_store
 from image2image_io.utils.utilities import grayscale, guess_rgb
 
 logger = logger.bind(src="Tiff")
@@ -22,7 +22,7 @@ logger = logger.bind(src="Tiff")
 def _open_tifffile_zarr(image_filepath: str | Path, series_index: int) -> Array[ty.Any] | Group:
     """Open a tifffile Zarr store through the Zarr 3 API."""
     store = ty.cast(ty.Any, imread(image_filepath, aszarr=True, series=series_index))
-    return zarr.open(ensure_zarr_store(store), mode="r")
+    return zarr.open(WholeValueStore(ensure_zarr_store(store)), mode="r")
 
 
 def tifffile_to_dask(im_fp: str | Path, largest_series: int) -> list[da.Array]:
